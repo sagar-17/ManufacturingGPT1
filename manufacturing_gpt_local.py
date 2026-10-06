@@ -1,78 +1,91 @@
+import io
+import json
 import os
 import re
 import tempfile
 
 import streamlit as st
+from snowflake.core import Root
 from snowflake.snowpark import Session
 
-st.set_page_config(
-    page_title="Manufacturing GPT",
-    page_icon="🏭",
-    layout="wide",
-)
+st.set_page_config(page_title="Manufacturing GPT v3", page_icon="🏭", layout="wide")
 
-# --- Custom CSS for better UX ---
 st.markdown("""
 <style>
-    /* Main container */
-    .block-container { padding-top: 2rem; max-width: 900px; }
-    
-    /* Header styling */
+    .block-container { padding-top: 2rem; max-width: 950px; }
     .main-header {
-        background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
-        padding: 2rem 2.5rem;
-        border-radius: 16px;
-        margin-bottom: 1.5rem;
-        color: white;
+        background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 50%, #0d9488 100%);
+        padding: 2rem 2.5rem; border-radius: 16px; margin-bottom: 1.5rem; color: white;
     }
     .main-header h1 { color: white !important; margin: 0; font-size: 2rem; }
     .main-header p { color: #b8c5d6; margin: 0.5rem 0 0 0; font-size: 0.95rem; }
-    
-    /* Status badge */
+    .version-badge {
+        display: inline-block; background: #0d9488; color: white;
+        padding: 0.2rem 0.6rem; border-radius: 12px; font-size: 0.7rem;
+        font-weight: 600; margin-left: 0.75rem; vertical-align: middle;
+    }
     .status-badge {
-        display: inline-block;
-        background: #22c55e;
-        color: white;
-        padding: 0.25rem 0.75rem;
-        border-radius: 20px;
-        font-size: 0.75rem;
-        font-weight: 600;
-        margin-top: 0.75rem;
+        display: inline-block; background: #22c55e; color: white;
+        padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.75rem;
+        font-weight: 600; margin-top: 0.75rem;
     }
-    .status-badge.empty {
-        background: #f59e0b;
-    }
-    
-    /* Category pills */
+    .status-badge.empty { background: #f59e0b; }
     .category-header {
-        font-size: 0.8rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        color: #6b7280;
-        margin: 1.5rem 0 0.5rem 0;
+        font-size: 0.8rem; font-weight: 600; text-transform: uppercase;
+        letter-spacing: 0.05em; color: #6b7280; margin: 1.5rem 0 0.5rem 0;
     }
-    
-    /* Sidebar improvements */
-    [data-testid="stSidebar"] {
-        background: #f8fafc;
-    }
-    
-    /* Chat messages */
+    [data-testid="stSidebar"] { background: #f8fafc; }
     .stChatMessage { border-radius: 12px; }
+    .asset-tab { margin-top: 0.5rem; }
+    .dup-highlight { background-color: #fef3c7; border-left: 3px solid #f59e0b; padding: 0.25rem 0.5rem; }
 </style>
 """, unsafe_allow_html=True)
 
+# ── Constants ──
 DATABASE = "MANUFACTURING_GPT"
 SCHEMA = "PUBLIC"
 STAGE = "DIAGRAMS_STAGE"
 TABLE = "DIAGRAMS"
-
-CHAT_MODEL = "llama4-maverick"
+SEARCH_SERVICE = "DIAGRAMS_SEARCH"
+AGENT_NAME = "MANUFACTURING_GPT_AGENT"
 VISION_MODEL = "pixtral-large"
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".webp"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".webp", ".tif"}
 PDF_EXTENSIONS = {".pdf"}
+
+DOCUMENT_TYPES = ["P&ID", "PFD", "Equipment Drawing", "Datasheet", "SOP", "Other"]
+
+# ── Expanded AI_EXTRACT schema (US-01, US-03, US-04) ──
+AI_EXTRACT_SCHEMA = {
+    "equipment": "List all equipment with tag number, name, and type (e.g., P-101 Centrifugal Pump, V-201 Flash Drum, E-301 Shell & Tube Heat Exchanger)",
+    "instruments_sensors": "List all instruments and sensors with tag number and measured variable (e.g., FT-101 Flow Transmitter, TI-202 Temperature Indicator, PT-301 Pressure Transmitter)",
+    "controllers": "List all controllers with tag number and controlled variable (e.g., FIC-101 Flow Controller, TIC-202 Temperature Controller, PIC-301 Pressure Controller)",
+    "control_valves": "List all control valves with tag number, type, and fail position (e.g., FV-101 Globe Valve Fail-Closed, TV-202 Butterfly Valve Fail-Open)",
+    "manual_valves": "List all manual valves with tag number, type, and line number (e.g., HV-101 Gate Valve on Line 6\"-P-101)",
+    "pipelines": "List all pipelines with line number, size, spec, and service (e.g., 6\"-P-101-A1A-CS Ammonia Liquid)",
+    "motors": "List all motors with tag number and driven equipment (e.g., M-101A driving P-101A)",
+    "alarms_interlocks": "List all alarms, trips, and interlocks with tag, type, setpoint, and action (e.g., PAHH-301 High-High Pressure Alarm at 15 barg, ESD-001 Emergency Shutdown)",
+    "process_streams": "List all process streams with ID, description, and conditions if shown (e.g., Stream 1: Ammonia Feed, 25°C, 10 barg)",
+}
+
+RELATIONSHIP_EXTRACT_SCHEMA = {
+    "control_loops": "List all control loops showing sensor → controller → final element (e.g., FT-101 → FIC-101 → FV-101 for flow control)",
+    "process_connections": "List all equipment-to-equipment connections with line number and service (e.g., V-201 → P-101A via 6\"-P-101 Ammonia Liquid)",
+    "process_flow_path": "Describe the main process flow path from inlet to outlet, listing equipment in order",
+}
+
+# ── Asset category display config ──
+ASSET_CATEGORIES = {
+    "equipment": {"label": "Equipment", "icon": "⚙️"},
+    "instruments_sensors": {"label": "Instruments-Sensors", "icon": "📡"},
+    "controllers": {"label": "Controllers", "icon": "🎛️"},
+    "control_valves": {"label": "Control Valves", "icon": "🔧"},
+    "manual_valves": {"label": "Manual Valves", "icon": "🔩"},
+    "pipelines": {"label": "Pipelines", "icon": "🔗"},
+    "motors": {"label": "Motors", "icon": "⚡"},
+    "alarms_interlocks": {"label": "Alarms & Interlocks", "icon": "🚨"},
+    "process_streams": {"label": "Process Streams", "icon": "🌊"},
+}
 
 QUESTION_CATEGORIES = {
     "Equipment & Layout": [
@@ -83,27 +96,28 @@ QUESTION_CATEGORIES = {
         "What safety systems and emergency shutdowns are present?",
         "What pressure relief devices and trip systems exist?",
     ],
-    "Instrumentation": [
-        "What instruments and control loops are shown?",
-        "Describe the control valve configurations",
+    "Control & Instrumentation": [
+        "What control loops are shown and how are they configured?",
+        "Describe the control valve configurations and fail positions",
     ],
     "Process & Flow": [
         "Trace the main process flow from start to finish",
-        "What are the input and output streams?",
+        "What are the input and output streams and their conditions?",
     ],
-    "Maintenance": [
+    "Maintenance & Piping": [
         "What isolation valves and drain points exist for maintenance?",
-        "What are the key maintenance access points?",
+        "List all pipeline line numbers, sizes, and services",
     ],
 }
 
 
+# ── Session ──
 @st.cache_resource
 def get_snowpark_session():
-    """Local development: uses connection name from ~/.snowflake/connections.toml"""
     return Session.builder.config("connection_name", "SFSEAPAC-SPAWAR_AWSEAST1").create()
 
 
+# ── File Operations ──
 def sanitize_filename(filename):
     name, ext = os.path.splitext(filename)
     name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name)
@@ -117,13 +131,18 @@ def upload_file_to_stage(session, file_bytes, filename):
     with open(tmp_path, 'wb') as f:
         f.write(file_bytes)
     try:
-        session.file.put(f"file://{tmp_path}", f"@{DATABASE}.{SCHEMA}.{STAGE}", auto_compress=False, overwrite=True)
+        session.file.put(
+            f"file://{tmp_path}",
+            f"@{DATABASE}.{SCHEMA}.{STAGE}",
+            auto_compress=False, overwrite=True,
+        )
     finally:
         os.unlink(tmp_path)
         os.rmdir(tmp_dir)
     return safe_name
 
 
+# ── Extraction (US-01, US-02) ──
 def extract_content_from_pdf(session, filename):
     sql = f"""
     SELECT SNOWFLAKE.CORTEX.AI_PARSE_DOCUMENT(
@@ -143,24 +162,22 @@ def extract_content_from_image(session, filename):
     ):content::VARCHAR AS content
     """
     ocr_result = session.sql(ocr_sql).collect()
-    ocr_text = ""
-    if ocr_result and ocr_result[0]["CONTENT"]:
-        ocr_text = ocr_result[0]["CONTENT"]
+    ocr_text = ocr_result[0]["CONTENT"] if ocr_result and ocr_result[0]["CONTENT"] else ""
 
-    prompt = """Look at this engineering diagram. Describe ONLY what you can clearly see:
-1. The type of system shown (refrigeration, reactor, piping, etc.)
+    prompt = """Analyze this engineering diagram. Describe ONLY what you can clearly see:
+1. The type of system shown (refrigeration, reactor, distillation, piping, etc.)
 2. How equipment is connected (flow direction, piping layout)
-3. Any symbols you recognize (valves, instruments, pumps)
+3. Any symbols you recognize (valves, instruments, pumps, heat exchangers)
 4. The general layout (left to right flow, top to bottom, etc.)
+5. Any tables, notes, or legend information visible
 
-Be brief and factual. Do NOT list equipment tag numbers - those are extracted separately via OCR.
-Do NOT guess or infer details that are not clearly visible."""
+Be precise and factual. Preserve all tag numbers, line numbers, and labels EXACTLY as shown.
+Do NOT modify, correct, or reformat any engineering tags or identifiers."""
 
     prompt_escaped = prompt.replace("'", "''")
     vision_sql = f"""
     SELECT SNOWFLAKE.CORTEX.AI_COMPLETE(
-        '{VISION_MODEL}',
-        '{prompt_escaped}',
+        '{VISION_MODEL}', '{prompt_escaped}',
         TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', '{filename}')
     ) AS response
     """
@@ -177,18 +194,72 @@ Do NOT guess or infer details that are not clearly visible."""
         combined += f"=== OCR EXTRACTED TEXT ===\n{ocr_text}\n\n"
     if vision_text:
         combined += f"=== VISUAL LAYOUT DESCRIPTION ===\n{vision_text}\n"
-
     return combined if combined else ""
 
 
-def save_diagram_metadata(session, filename, file_type, extracted_content, description):
-    content_escaped = extracted_content.replace("'", "''")
-    desc_escaped = description.replace("'", "''")
+def extract_structured_fields(session, filename):
+    """US-01/US-03: Extract 9 asset categories using AI_EXTRACT."""
+    response_format = json.dumps(AI_EXTRACT_SCHEMA)
     sql = f"""
-    INSERT INTO {DATABASE}.{SCHEMA}.{TABLE} (FILENAME, FILE_TYPE, STAGE_PATH, EXTRACTED_CONTENT, DESCRIPTION)
-    VALUES ('{filename}', '{file_type}', '@{DATABASE}.{SCHEMA}.{STAGE}/{filename}', '{content_escaped}', '{desc_escaped}')
+    SELECT SNOWFLAKE.CORTEX.AI_EXTRACT(
+        file => TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', ?),
+        responseFormat => PARSE_JSON(?)
+    ) AS result
     """
-    session.sql(sql).collect()
+    try:
+        result = session.sql(sql, params=[filename, response_format]).collect()
+        if result and result[0]["RESULT"]:
+            raw = result[0]["RESULT"]
+            if isinstance(raw, str):
+                parsed = json.loads(raw)
+            else:
+                parsed = raw
+            return parsed.get("response", parsed)
+    except Exception as e:
+        st.warning(f"AI_EXTRACT (fields): {e}")
+    return {}
+
+
+def extract_relationships(session, filename):
+    """US-04: Extract process and control relationships."""
+    response_format = json.dumps(RELATIONSHIP_EXTRACT_SCHEMA)
+    sql = f"""
+    SELECT SNOWFLAKE.CORTEX.AI_EXTRACT(
+        file => TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', ?),
+        responseFormat => PARSE_JSON(?)
+    ) AS result
+    """
+    try:
+        result = session.sql(sql, params=[filename, response_format]).collect()
+        if result and result[0]["RESULT"]:
+            raw = result[0]["RESULT"]
+            if isinstance(raw, str):
+                parsed = json.loads(raw)
+            else:
+                parsed = raw
+            return parsed.get("response", parsed)
+    except Exception as e:
+        st.warning(f"AI_EXTRACT (relationships): {e}")
+    return {}
+
+
+# ── Database Operations ──
+def save_diagram_metadata(session, filename, file_type, extracted_content,
+                          description, extracted_fields, relationships, doc_type):
+    fields_json = json.dumps(extracted_fields) if extracted_fields else '{}'
+    rel_json = json.dumps(relationships) if relationships else '{}'
+    stage_path = f'@{DATABASE}.{SCHEMA}.{STAGE}/{filename}'
+    sql = f"""
+    INSERT INTO {DATABASE}.{SCHEMA}.{TABLE}
+        (FILENAME, FILE_TYPE, STAGE_PATH, EXTRACTED_CONTENT, DESCRIPTION,
+         EXTRACTED_FIELDS, RELATIONSHIPS, DOCUMENT_TYPE)
+    SELECT ?, ?, ?, ?, ?, PARSE_JSON(?), PARSE_JSON(?), ?
+    """
+    session.sql(sql, params=[
+        filename, file_type, stage_path,
+        extracted_content, description,
+        fields_json, rel_json, doc_type
+    ]).collect()
 
 
 def get_all_diagrams(session):
@@ -197,76 +268,272 @@ def get_all_diagrams(session):
 
 
 def delete_diagram(session, diagram_id):
-    id_escaped = diagram_id.replace("'", "''")
+    id_escaped = str(diagram_id).replace("'", "''")
     sql = f"DELETE FROM {DATABASE}.{SCHEMA}.{TABLE} WHERE ID = '{id_escaped}'"
     session.sql(sql).collect()
 
 
-def build_system_prompt(diagrams):
-    base = """You are an expert manufacturing engineer and process specialist. You have deep knowledge of:
-- Piping and Instrumentation Diagrams (P&ID)
-- Chemical and petrochemical process plants
-- Process control and instrumentation (ISA/ISO standards)
-- Equipment: reactors, evaporators, compressors, heat exchangers, pumps, valves
-- Safety systems: emergency shutdowns, trip systems, pressure relief
-- Ammonia refrigeration, process water cooling, chilled water systems
+# ── Search (US-05) ──
+def search_diagrams(session, query, limit=5):
+    root = Root(session)
+    search_svc = (
+        root.databases[DATABASE].schemas[SCHEMA]
+        .cortex_search_services[SEARCH_SERVICE]
+    )
+    try:
+        resp = search_svc.search(
+            query=query,
+            columns=["EXTRACTED_CONTENT", "FILENAME", "DESCRIPTION", "DOCUMENT_TYPE"],
+            limit=limit,
+        )
+        return resp.results
+    except Exception as e:
+        st.error(f"Cortex Search error: {e}")
+        return []
 
-"""
-    if diagrams:
-        base += f"You have access to {len(diagrams)} uploaded P&ID diagram(s). Here is the extracted content from each:\n\n"
-        for i, d in enumerate(diagrams, 1):
-            base += f"--- DIAGRAM {i}: {d['FILENAME']} ---\n"
-            if d["DESCRIPTION"]:
-                base += f"Description: {d['DESCRIPTION']}\n"
-            if d["EXTRACTED_CONTENT"]:
-                base += f"Content:\n{d['EXTRACTED_CONTENT']}\n"
-            base += "\n"
+
+# ── Agent (US-05) ──
+def call_cortex_agent(session, messages):
+    """Call Cortex Agent with history folded into single user message.
+    Uses parameterized query to avoid SQL escaping issues."""
+    current_question = messages[-1]["content"]
+    history = messages[:-1]
+
+    if history:
+        context_parts = ["Here is our conversation so far:"]
+        for msg in history:
+            role = "User" if msg["role"] == "user" else "Assistant"
+            context_parts.append(f"{role}: {msg['content']}")
+        context_parts.append(f"\nNow answer this follow-up question: {current_question}")
+        full_text = "\n".join(context_parts)
     else:
-        base += "No diagrams have been uploaded yet. You can still answer general manufacturing and P&ID questions.\n"
+        full_text = current_question
 
-    base += """
-When answering:
-1. Reference specific diagram filenames and equipment tags when possible
-2. Use markdown formatting: headers, bold, bullet lists for readability
-3. Explain technical concepts clearly for both operators and engineers
-4. Suggest 2-3 follow-up questions at the end
-5. If asked about safety, always err on the side of caution
-6. If information is not available in the uploaded diagrams, say so clearly
-"""
-    return base
+    agent_messages = [{"role": "user", "content": [{"type": "text", "text": full_text}]}]
+    payload = json.dumps({"messages": agent_messages})
 
-
-def call_cortex_complete(session, messages, diagrams):
-    system_prompt = build_system_prompt(diagrams)
-    prompt_parts = [f"SYSTEM: {system_prompt}"]
-    for msg in messages:
-        prompt_parts.append(f"{msg['role'].upper()}: {msg['content']}")
-    prompt_parts.append("ASSISTANT:")
-    prompt = "\n\n".join(prompt_parts)
-    prompt_escaped = prompt.replace("'", "''")
-
-    sql = f"SELECT SNOWFLAKE.CORTEX.COMPLETE('{CHAT_MODEL}', '{prompt_escaped}') AS response"
-    result = session.sql(sql).collect()
-    if result and result[0]["RESPONSE"]:
-        return result[0]["RESPONSE"]
+    agent_name = f"{DATABASE}.{SCHEMA}.{AGENT_NAME}"
+    sql = "SELECT SNOWFLAKE.CORTEX.DATA_AGENT_RUN(?, ?, TRUE) AS response"
+    try:
+        result = session.sql(sql, params=[agent_name, payload]).collect()
+        if result and result[0]["RESPONSE"]:
+            resp = json.loads(result[0]["RESPONSE"])
+            if isinstance(resp, dict):
+                content = resp.get("content", [])
+                text_parts = []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        text_parts.append(block["text"])
+                if text_parts:
+                    return "\n".join(text_parts)
+                return json.dumps(resp, indent=2)
+            return str(resp)
+    except Exception as e:
+        return f"Agent error: {e}\n\nFalling back to direct search..."
     return "I couldn't generate a response. Please try again."
 
 
+# ── Excel Export (US-03) ──
+def build_excel_export(diagrams):
+    """Generate an Excel file with one sheet per asset category + relationships."""
+    try:
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    except ImportError:
+        return None
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    header_font = Font(bold=True, color="FFFFFF", size=11)
+    header_fill = PatternFill(start_color="0D9488", end_color="0D9488", fill_type="solid")
+    header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    dup_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    thin_border = Border(
+        left=Side(style='thin'), right=Side(style='thin'),
+        top=Side(style='thin'), bottom=Side(style='thin'),
+    )
+
+    def style_header(ws, num_cols):
+        for col in range(1, num_cols + 1):
+            cell = ws.cell(row=1, column=col)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = header_align
+            cell.border = thin_border
+
+    def auto_width(ws):
+        for col in ws.columns:
+            max_len = 0
+            col_letter = col[0].column_letter
+            for cell in col:
+                if cell.value:
+                    max_len = max(max_len, len(str(cell.value)))
+            ws.column_dimensions[col_letter].width = min(max_len + 4, 50)
+
+    # Collect all extracted data across diagrams
+    all_data = {}
+    for cat in ASSET_CATEGORIES:
+        all_data[cat] = []
+
+    all_relationships = {"control_loops": [], "process_connections": []}
+
+    for d in diagrams:
+        filename = d["FILENAME"]
+        # Parse extracted fields
+        try:
+            fields = d["EXTRACTED_FIELDS"]
+            if isinstance(fields, str):
+                fields = json.loads(fields)
+        except (KeyError, IndexError):
+            fields = None
+        if not fields:
+            fields = {}
+
+        for cat in ASSET_CATEGORIES:
+            items = fields.get(cat, [])
+            if isinstance(items, str):
+                items = [items]
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        item["_source"] = filename
+                        all_data[cat].append(item)
+                    elif isinstance(item, str) and item.strip():
+                        all_data[cat].append({"description": item, "_source": filename})
+
+        # Parse relationships
+        try:
+            rels = d["RELATIONSHIPS"]
+            if isinstance(rels, str):
+                rels = json.loads(rels)
+        except (KeyError, IndexError):
+            rels = None
+        if rels:
+            for rtype in ["control_loops", "process_connections"]:
+                items = rels.get(rtype, [])
+                if isinstance(items, str):
+                    items = [items]
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            item["_source"] = filename
+                            all_relationships[rtype].append(item)
+                        elif isinstance(item, str) and item.strip():
+                            all_relationships[rtype].append({"description": item, "_source": filename})
+
+    # Create sheets for each asset category
+    for cat, config in ASSET_CATEGORIES.items():
+        items = all_data[cat]
+        ws = wb.create_sheet(title=config["label"][:31])
+
+        if not items:
+            ws.append(["No data extracted for this category"])
+            continue
+
+        # Determine columns from all items
+        all_keys = []
+        for item in items:
+            for k in item:
+                if k not in all_keys and k != "_source":
+                    all_keys.append(k)
+        all_keys.append("Source Document")
+
+        ws.append(all_keys)
+        style_header(ws, len(all_keys))
+
+        # Track tags for duplicate detection
+        seen_tags = {}
+        tag_key = all_keys[0] if all_keys else None
+
+        for row_idx, item in enumerate(items, start=2):
+            row = []
+            for k in all_keys[:-1]:
+                val = item.get(k, "")
+                if isinstance(val, (list, dict)):
+                    val = json.dumps(val)
+                row.append(str(val) if val else "")
+            row.append(item.get("_source", ""))
+            ws.append(row)
+
+            # Highlight duplicates
+            if tag_key and row[0]:
+                tag_val = row[0]
+                if tag_val in seen_tags:
+                    for col in range(1, len(all_keys) + 1):
+                        ws.cell(row=row_idx, column=col).fill = dup_fill
+                    prev_row = seen_tags[tag_val]
+                    for col in range(1, len(all_keys) + 1):
+                        ws.cell(row=prev_row, column=col).fill = dup_fill
+                seen_tags[tag_val] = row_idx
+
+        auto_width(ws)
+        ws.freeze_panes = "A2"
+
+    # Control Loops sheet
+    ws = wb.create_sheet(title="Control Loops")
+    cl_items = all_relationships["control_loops"]
+    if cl_items:
+        cl_keys = []
+        for item in cl_items:
+            for k in item:
+                if k not in cl_keys and k != "_source":
+                    cl_keys.append(k)
+        cl_keys.append("Source Document")
+        ws.append(cl_keys)
+        style_header(ws, len(cl_keys))
+        for item in cl_items:
+            row = [str(item.get(k, "")) for k in cl_keys[:-1]]
+            row.append(item.get("_source", ""))
+            ws.append(row)
+        auto_width(ws)
+        ws.freeze_panes = "A2"
+    else:
+        ws.append(["No control loop data extracted"])
+
+    # Process Connections sheet
+    ws = wb.create_sheet(title="Process Connections")
+    pc_items = all_relationships["process_connections"]
+    if pc_items:
+        pc_keys = []
+        for item in pc_items:
+            for k in item:
+                if k not in pc_keys and k != "_source":
+                    pc_keys.append(k)
+        pc_keys.append("Source Document")
+        ws.append(pc_keys)
+        style_header(ws, len(pc_keys))
+        for item in pc_items:
+            row = [str(item.get(k, "")) for k in pc_keys[:-1]]
+            row.append(item.get("_source", ""))
+            ws.append(row)
+        auto_width(ws)
+        ws.freeze_panes = "A2"
+    else:
+        ws.append(["No process connection data extracted"])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
+# ── UI Components ──
 def render_sidebar(session, diagrams):
     with st.sidebar:
-        st.markdown("### Upload Diagrams")
+        st.markdown("### Upload Documents")
         uploaded_files = st.file_uploader(
-            "Drop P&ID images or PDFs here",
-            type=["png", "jpg", "jpeg", "pdf", "bmp", "tiff", "webp"],
+            "Drop engineering documents here",
+            type=["png", "jpg", "jpeg", "pdf", "bmp", "tiff", "tif", "webp"],
             accept_multiple_files=True,
             key="file_uploader",
             label_visibility="collapsed",
         )
 
         if uploaded_files:
+            doc_type = st.selectbox("Document Type", DOCUMENT_TYPES, index=0)
             description = st.text_input(
-                "Description",
-                placeholder="e.g., Ammonia refrigeration system",
+                "Description", placeholder="e.g., Ammonia refrigeration P&ID",
                 label_visibility="collapsed",
             )
             if st.button("Process & Upload", use_container_width=True, type="primary"):
@@ -275,11 +542,11 @@ def render_sidebar(session, diagrams):
                     ext = os.path.splitext(original_name)[1].lower()
 
                     with st.status(f"Processing {original_name}...", expanded=True) as status:
-                        st.write("Uploading to Snowflake stage...")
+                        st.write("📤 Uploading to Snowflake stage...")
                         file_bytes = uploaded_file.read()
                         safe_name = upload_file_to_stage(session, file_bytes, original_name)
 
-                        st.write("Extracting content with AI...")
+                        st.write("📄 Extracting content (OCR + Vision)...")
                         if ext in PDF_EXTENSIONS:
                             extracted = extract_content_from_pdf(session, safe_name)
                             file_type = "pdf"
@@ -287,27 +554,56 @@ def render_sidebar(session, diagrams):
                             extracted = extract_content_from_image(session, safe_name)
                             file_type = "image"
 
-                        st.write("Saving metadata...")
-                        save_diagram_metadata(session, safe_name, file_type, extracted, description or "")
-                        status.update(label=f"{original_name} done!", state="complete")
+                        st.write("🔬 Extracting structured fields (9 asset categories)...")
+                        fields = extract_structured_fields(session, safe_name)
+
+                        st.write("🔗 Extracting process & control relationships...")
+                        relationships = extract_relationships(session, safe_name)
+
+                        st.write("💾 Saving metadata...")
+                        save_diagram_metadata(
+                            session, safe_name, file_type, extracted,
+                            description or "", fields, relationships, doc_type,
+                        )
+                        status.update(label=f"✅ {original_name} done!", state="complete")
 
                 st.rerun()
 
         st.markdown("---")
-        st.markdown(f"### Loaded Diagrams ({len(diagrams)})")
+
+        # Excel export button (US-03)
+        if diagrams:
+            excel_buf = build_excel_export(diagrams)
+            if excel_buf:
+                st.download_button(
+                    "📥 Export to Excel",
+                    data=excel_buf,
+                    file_name="engineering_extraction.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+            else:
+                st.caption("Install openpyxl for Excel export")
+
+        st.markdown("---")
+        st.markdown(f"### Loaded Documents ({len(diagrams)})")
 
         if not diagrams:
-            st.caption("No diagrams uploaded yet")
+            st.caption("No documents uploaded yet")
         else:
             for d in diagrams:
                 col1, col2 = st.columns([4, 1])
                 with col1:
                     icon = "📄" if d["FILE_TYPE"] == "pdf" else "🖼️"
+                    try:
+                        dtype = d["DOCUMENT_TYPE"] or ""
+                    except (KeyError, IndexError):
+                        dtype = ""
                     st.markdown(f"{icon} **{d['FILENAME'][:25]}**")
-                    if d["DESCRIPTION"]:
-                        st.caption(d["DESCRIPTION"])
+                    if dtype:
+                        st.caption(f"Type: {dtype}")
                 with col2:
-                    if st.button("✕", key=f"del_{d['ID']}", help="Delete this diagram"):
+                    if st.button("✕", key=f"del_{d['ID']}", help="Delete"):
                         delete_diagram(session, d["ID"])
                         st.rerun()
 
@@ -317,33 +613,169 @@ def render_sidebar(session, diagrams):
             st.rerun()
 
         st.markdown("---")
-        st.caption("**Models**: llama4-maverick (chat) + pixtral-large (vision)")
-        st.caption("**Storage**: Snowflake Internal Stage")
+        st.caption("**v3**: Cortex Agent + Search + AI_EXTRACT + Excel Export")
+        st.caption("**Covers**: US-01 to US-05")
+        st.caption("**Storage**: Snowflake Internal Stage (data never leaves Snowflake)")
 
 
 def render_header(diagrams):
     count = len(diagrams)
-    if count > 0:
-        badge = f'<span class="status-badge">{count} diagram{"s" if count > 1 else ""} loaded</span>'
-    else:
-        badge = '<span class="status-badge empty">No diagrams uploaded</span>'
-
+    badge = (f'<span class="status-badge">{count} document{"s" if count != 1 else ""} loaded</span>'
+             if count > 0 else '<span class="status-badge empty">No documents uploaded</span>')
     st.markdown(f"""
     <div class="main-header">
-        <h1>Manufacturing GPT</h1>
-        <p>Upload P&ID diagrams and ask any question about equipment, safety, instrumentation, and process flows.</p>
+        <h1>Manufacturing GPT <span class="version-badge">v3</span></h1>
+        <p>Upload P&IDs, PFDs, Datasheets, Equipment Drawings, and SOPs.
+           Ask questions, export structured data, and trace process relationships.</p>
+        <p style="color: #5eead4; font-size: 0.8rem; margin-top: 0.5rem;">
+            Cortex Agent + Cortex Search + AI_EXTRACT + Excel Export &middot; All data stays in Snowflake
+        </p>
         {badge}
     </div>
     """, unsafe_allow_html=True)
 
 
+def render_structured_data_tabs(diagrams):
+    """US-03: Show structured fields organized by asset category in tabs."""
+    has_fields = False
+    for d in diagrams:
+        try:
+            if d["EXTRACTED_FIELDS"]:
+                has_fields = True
+                break
+        except (KeyError, IndexError):
+            pass
+    if not has_fields:
+        return
+
+    with st.expander("📊 Structured Engineering Data (by Asset Category)", expanded=False):
+        tab_labels = [f"{c['icon']} {c['label']}" for c in ASSET_CATEGORIES.values()]
+        tabs = st.tabs(tab_labels)
+
+        for tab, (cat, config) in zip(tabs, ASSET_CATEGORIES.items()):
+            with tab:
+                all_items = []
+                for d in diagrams:
+                    try:
+                        fields = d["EXTRACTED_FIELDS"]
+                        if isinstance(fields, str):
+                            fields = json.loads(fields)
+                    except (KeyError, IndexError):
+                        fields = None
+                    if not fields:
+                        continue
+                    items = fields.get(cat, [])
+                    if isinstance(items, str):
+                        items = [items]
+                    if isinstance(items, list):
+                        for item in items:
+                            if isinstance(item, dict):
+                                item["_source"] = d["FILENAME"]
+                                all_items.append(item)
+                            elif isinstance(item, str) and item.strip():
+                                all_items.append({"value": item, "_source": d["FILENAME"]})
+
+                if not all_items:
+                    st.caption(f"No {config['label'].lower()} data extracted")
+                else:
+                    # Check for duplicates
+                    seen = {}
+                    for item in all_items:
+                        key = list(item.values())[0] if item else ""
+                        if key in seen and key != "":
+                            seen[key] += 1
+                        else:
+                            seen[key] = 1
+                    dups = {k for k, v in seen.items() if v > 1}
+
+                    for item in all_items:
+                        first_val = list(item.values())[0] if item else ""
+                        is_dup = first_val in dups
+                        display_parts = []
+                        for k, v in item.items():
+                            if k == "_source":
+                                continue
+                            display_parts.append(f"**{k}**: {v}")
+                        line = " | ".join(display_parts)
+                        src = item.get("_source", "")
+                        if is_dup:
+                            st.markdown(f'<div class="dup-highlight">⚠️ {line} <em>(Source: {src})</em></div>',
+                                        unsafe_allow_html=True)
+                        else:
+                            st.markdown(f"- {line} *(Source: {src})*")
+
+
+def render_relationships(diagrams):
+    """US-04: Show process and control relationships."""
+    has_rels = False
+    for d in diagrams:
+        try:
+            if d["RELATIONSHIPS"]:
+                has_rels = True
+                break
+        except (KeyError, IndexError):
+            pass
+    if not has_rels:
+        return
+
+    with st.expander("🔗 Process & Control Relationships", expanded=False):
+        tab_cl, tab_pc, tab_flow = st.tabs(["Control Loops", "Process Connections", "Flow Path"])
+
+        for d in diagrams:
+            try:
+                rels = d["RELATIONSHIPS"]
+                if isinstance(rels, str):
+                    rels = json.loads(rels)
+            except (KeyError, IndexError):
+                rels = None
+            if not rels:
+                continue
+            fname = d["FILENAME"]
+
+            with tab_cl:
+                loops = rels.get("control_loops", [])
+                if isinstance(loops, str):
+                    loops = [loops]
+                if loops:
+                    st.markdown(f"**{fname}**")
+                    for loop in loops:
+                        if isinstance(loop, dict):
+                            parts = [f"**{k}**: {v}" for k, v in loop.items()]
+                            st.markdown(f"- {' | '.join(parts)}")
+                        else:
+                            st.markdown(f"- {loop}")
+
+            with tab_pc:
+                conns = rels.get("process_connections", [])
+                if isinstance(conns, str):
+                    conns = [conns]
+                if conns:
+                    st.markdown(f"**{fname}**")
+                    for conn in conns:
+                        if isinstance(conn, dict):
+                            parts = [f"**{k}**: {v}" for k, v in conn.items()]
+                            st.markdown(f"- {' | '.join(parts)}")
+                        else:
+                            st.markdown(f"- {conn}")
+
+            with tab_flow:
+                flow = rels.get("process_flow_path", "")
+                if flow:
+                    st.markdown(f"**{fname}**")
+                    if isinstance(flow, list):
+                        for step in flow:
+                            st.markdown(f"- {step}")
+                    else:
+                        st.markdown(str(flow))
+
+
 def render_question_suggestions(diagrams):
     if not diagrams:
         st.markdown("#### Get Started")
-        st.markdown("Upload a P&ID diagram using the sidebar, then ask questions about it here.")
+        st.markdown("Upload an engineering document using the sidebar, then ask questions about it here.")
         return
 
-    with st.expander("Suggested Questions", expanded=not st.session_state.messages):
+    with st.expander("💡 Suggested Questions", expanded=not st.session_state.messages):
         for category, questions in QUESTION_CATEGORIES.items():
             st.markdown(f"<div class='category-header'>{category}</div>", unsafe_allow_html=True)
             cols = st.columns(2)
@@ -354,6 +786,19 @@ def render_question_suggestions(diagrams):
                         st.rerun()
 
 
+def handle_user_message(session, user_input, diagrams):
+    st.session_state.messages.append({"role": "user", "content": user_input})
+    with st.chat_message("user"):
+        st.markdown(user_input)
+    with st.chat_message("assistant"):
+        with st.spinner("Agent is analyzing documents..."):
+            response = call_cortex_agent(session, st.session_state.messages)
+        st.markdown(response)
+    st.session_state.messages.append({"role": "assistant", "content": response})
+    st.rerun()
+
+
+# ── Main ──
 def main():
     session = get_snowpark_session()
 
@@ -366,6 +811,8 @@ def main():
 
     render_sidebar(session, diagrams)
     render_header(diagrams)
+    render_structured_data_tabs(diagrams)
+    render_relationships(diagrams)
     render_question_suggestions(diagrams)
 
     if st.session_state.messages:
@@ -378,32 +825,10 @@ def main():
     selected = st.session_state.selected_question
     if selected:
         st.session_state.selected_question = None
-        st.session_state.messages.append({"role": "user", "content": selected})
+        handle_user_message(session, selected, diagrams)
 
-        with st.chat_message("user"):
-            st.markdown(selected)
-
-        with st.chat_message("assistant"):
-            with st.spinner("Analyzing diagrams..."):
-                response = call_cortex_complete(session, st.session_state.messages, diagrams)
-            st.markdown(response)
-
-        st.session_state.messages.append({"role": "assistant", "content": response})
-        st.rerun()
-
-    if prompt := st.chat_input("Ask about your P&ID diagrams..."):
-        st.session_state.messages.append({"role": "user", "content": prompt})
-
-        with st.chat_message("user"):
-            st.markdown(prompt)
-
-        with st.chat_message("assistant"):
-            with st.spinner("Analyzing diagrams..."):
-                response = call_cortex_complete(session, st.session_state.messages, diagrams)
-            st.markdown(response)
-
-        st.session_state.messages.append({"role": "assistant", "content": response})
-        st.rerun()
+    if prompt := st.chat_input("Ask about your engineering documents..."):
+        handle_user_message(session, prompt, diagrams)
 
 
 if __name__ == "__main__":

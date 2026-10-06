@@ -2,13 +2,15 @@
 
 An AI-powered engineering document assistant built on **Snowflake Cortex AI**. Upload P&IDs, PFDs, datasheets, equipment drawings, and SOPs — then ask questions, extract structured data, and export asset registers to Excel. All processing runs inside Snowflake; no data leaves your account.
 
-## Version History
+## Features
 
-| Version | What it adds |
-|---------|-------------|
-| **v1** | Upload + OCR/Vision + conversational Q&A (direct LLM, no search) |
-| **v2** | Cortex Search (scalable retrieval) + Cortex Agent (orchestration) + AI_EXTRACT (6 structured fields) + parameterized SQL |
-| **v3** | 9 asset categories + 3 relationship types + Excel export + document type classification + enhanced source citations |
+- **Upload** P&IDs, PFDs, datasheets, equipment drawings, SOPs (PNG, JPG, PDF)
+- **AI_EXTRACT** across 9 asset categories + 3 relationship types
+- **Cortex Search** for scalable retrieval (only relevant chunks, not full context)
+- **Cortex Agent** with source-cited responses
+- **Excel export** with styled sheets per category and duplicate tag highlighting
+- **Multi-turn chat** with conversation history folding
+- **Data sovereignty** — all processing inside Snowflake, no data egress
 
 ---
 
@@ -20,7 +22,7 @@ An AI-powered engineering document assistant built on **Snowflake Cortex AI**. U
 │                                                                              │
 │  ┌─────────────────────────────────────────────────────────────────────┐     │
 │  │  Streamlit in Snowflake (SPCS Container Runtime)                    │     │
-│  │  ├── streamlit_app_v3.py          (SiS entry point)                 │     │
+│  │  ├── streamlit_app.py             (SiS entry point)                 │     │
 │  │  ├── pyproject.toml               (openpyxl, snowpark, streamlit)   │     │
 │  │  └── PYPI_ACCESS_INTEGRATION      (downloads packages at runtime)   │     │
 │  └────────────────┬────────────────────────────────────────────────────┘     │
@@ -155,7 +157,7 @@ Upload the files (via Snowpark, SnowSQL, or Snowsight UI):
 # Using Snowpark (Python)
 from snowflake.snowpark import Session
 session = Session.builder.config("connection_name", "YOUR_CONNECTION").create()
-session.file.put("streamlit_app_v3.py", "@MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE", auto_compress=False, overwrite=True)
+session.file.put("streamlit_app.py", "@MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE", auto_compress=False, overwrite=True)
 session.file.put("pyproject.toml", "@MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE", auto_compress=False, overwrite=True)
 ```
 
@@ -164,7 +166,7 @@ session.file.put("pyproject.toml", "@MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE", 
 ```sql
 CREATE STREAMLIT MANUFACTURING_GPT.PUBLIC.MANUFACTURING_GPT
   FROM @MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE
-  MAIN_FILE = 'streamlit_app_v3.py'
+  MAIN_FILE = 'streamlit_app.py'
   QUERY_WAREHOUSE = 'SNOW_INTELLIGENCE_DEMO_WH'
   RUNTIME_NAME = 'SYSTEM$ST_CONTAINER_RUNTIME_PY3_11'
   COMPUTE_POOL = 'SYSTEM_COMPUTE_POOL_CPU'
@@ -191,10 +193,10 @@ DROP STREAMLIT IF EXISTS MANUFACTURING_GPT.PUBLIC.MANUFACTURING_GPT;
 pip install streamlit snowflake-snowpark-python snowflake-connector-python openpyxl
 
 # Ensure your connection is configured in ~/.snowflake/connections.toml
-# Then edit manufacturing_gpt_local_v3.py line 117 with your connection name
+# Then edit manufacturing_gpt_local.py line 117 with your connection name
 
 # Run the app
-streamlit run manufacturing_gpt_local_v3.py --server.port 8503
+streamlit run manufacturing_gpt_local.py --server.port 8503
 ```
 
 The local version uses `Session.builder.config("connection_name", "YOUR_CONNECTION").create()` instead of `st.connection("snowflake").session()`.
@@ -205,30 +207,14 @@ The local version uses `Session.builder.config("connection_name", "YOUR_CONNECTI
 
 ```
 manufacturing-gpt-repo/
-│
-├── v1 (Basic)
-│   ├── streamlit_app.py                # SiS entry point — direct LLM Q&A
-│   ├── manufacturing_gpt_local.py      # Local dev version
-│   ├── setup.sql                       # Database, stage, table (7 columns)
-│   └── snowflake.yml                   # Deployment config
-│
-├── v2 (Search + Agent + AI_EXTRACT)
-│   ├── streamlit_app_v2.py             # SiS — Cortex Agent + Search
-│   ├── manufacturing_gpt_local_v2.py   # Local dev version
-│   ├── setup_v2.sql                    # Adds: search service, agent, EXTRACTED_FIELDS
-│   └── snowflake_v2.yml                # Deployment config
-│
-├── v3 (Full Feature Set)
-│   ├── streamlit_app_v3.py             # SiS — 9 categories, relationships, Excel
-│   ├── manufacturing_gpt_local_v3.py   # Local dev version
-│   ├── setup_v3.sql                    # Full setup: all objects from scratch
-│   └── snowflake_v3.yml                # Deployment config
-│
-├── Shared
-│   ├── pyproject.toml                  # Python dependencies (openpyxl, snowpark, streamlit)
-│   ├── manufacturing_gpt_architecture.html  # Interactive architecture diagram (v1→v2)
-│   ├── .gitignore
-│   └── README.md                       # This file
+├── streamlit_app.py                    # SiS entry point (uses st.connection)
+├── manufacturing_gpt_local.py          # Local dev version (uses Session.builder)
+├── setup.sql                           # Full Snowflake setup (all objects)
+├── snowflake.yml                       # Snow CLI deployment config
+├── pyproject.toml                      # Python dependencies (openpyxl, snowpark, streamlit)
+├── manufacturing_gpt_architecture.html # Interactive architecture diagram
+├── .gitignore
+└── README.md
 ```
 
 ---
