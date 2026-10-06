@@ -1,0 +1,17 @@
+definition_version: 2
+entities:
+  manufacturing_gpt:
+    type: streamlit
+    identifier:
+      name: MANUFACTURING_GPT
+      database: MANUFACTURING_GPT
+      schema: PUBLIC
+    query_warehouse: SNOW_INTELLIGENCE_DEMO_WH
+    runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11
+    compute_pool: SYSTEM_COMPUTE_POOL_CPU
+    external_access_integrations:
+      - PYPI_ACCESS_INTEGRATION
+    main_file: streamlit_app_v3.py
+    artifacts:
+      - streamlit_app_v3.py
+      - pyproject.toml

@@ -1,122 +1,344 @@
 # Manufacturing GPT
 
-A Streamlit-in-Snowflake (SiS) application that lets you upload P&ID (Piping & Instrumentation Diagrams) and chat with them using Snowflake Cortex AI.
+An AI-powered engineering document assistant built on **Snowflake Cortex AI**. Upload P&IDs, PFDs, datasheets, equipment drawings, and SOPs — then ask questions, extract structured data, and export asset registers to Excel. All processing runs inside Snowflake; no data leaves your account.
 
-## Features
+## Version History
 
-- **Upload P&ID diagrams** (PNG, JPG, PDF) to a Snowflake internal stage
-- **AI-powered extraction** using OCR (`AI_PARSE_DOCUMENT`) + vision (`pixtral-large`)
-- **Conversational Q&A** powered by `llama4-maverick` via Snowflake Cortex
-- **10 suggested questions** across 5 categories: Equipment, Safety, Instrumentation, Process Flow, Maintenance
-- **Runs on SPCS** (Snowpark Container Services) with container runtime
+| Version | What it adds |
+|---------|-------------|
+| **v1** | Upload + OCR/Vision + conversational Q&A (direct LLM, no search) |
+| **v2** | Cortex Search (scalable retrieval) + Cortex Agent (orchestration) + AI_EXTRACT (6 structured fields) + parameterized SQL |
+| **v3** | 9 asset categories + 3 relationship types + Excel export + document type classification + enhanced source citations |
+
+---
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────┐
-│  Streamlit App (SPCS Container Runtime)         │
-│  ├── streamlit_app.py (SiS entry point)         │
-│  └── pyproject.toml (dependencies)              │
-├─────────────────────────────────────────────────┤
-│  Snowflake Cortex AI                            │
-│  ├── AI_PARSE_DOCUMENT (OCR)                    │
-│  ├── AI_COMPLETE + pixtral-large (vision)       │
-│  └── COMPLETE + llama4-maverick (chat)          │
-├─────────────────────────────────────────────────┤
-│  Snowflake Storage                              │
-│  ├── DIAGRAMS_STAGE (internal stage)            │
-│  └── DIAGRAMS table (metadata + extracted text) │
-└─────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                        SNOWFLAKE ACCOUNT                                     │
+│                                                                              │
+│  ┌─────────────────────────────────────────────────────────────────────┐     │
+│  │  Streamlit in Snowflake (SPCS Container Runtime)                    │     │
+│  │  ├── streamlit_app_v3.py          (SiS entry point)                 │     │
+│  │  ├── pyproject.toml               (openpyxl, snowpark, streamlit)   │     │
+│  │  └── PYPI_ACCESS_INTEGRATION      (downloads packages at runtime)   │     │
+│  └────────────────┬────────────────────────────────────────────────────┘     │
+│                   │                                                          │
+│  ┌────────────────▼────────────────────────────────────────────────────┐     │
+│  │  Upload Pipeline (per document)                                     │     │
+│  │                                                                     │     │
+│  │  1. PUT file → @DIAGRAMS_STAGE                                      │     │
+│  │  2. AI_PARSE_DOCUMENT (OCR)      → raw text                         │     │
+│  │  3. AI_COMPLETE + pixtral-large  → visual layout description        │     │
+│  │  4. AI_EXTRACT × 9 categories   → EXTRACTED_FIELDS (VARIANT)       │     │
+│  │  5. AI_EXTRACT × 3 relationships→ RELATIONSHIPS (VARIANT)          │     │
+│  │  6. AI_COMPLETE (description)    → DESCRIPTION column               │     │
+│  │  7. INSERT → DIAGRAMS table      → triggers Cortex Search indexing  │     │
+│  └─────────────────────────────────────────────────────────────────────┘     │
+│                                                                              │
+│  ┌─────────────────────────────────────────────────────────────────────┐     │
+│  │  Query Pipeline (per question)                                      │     │
+│  │                                                                     │     │
+│  │  User Question                                                      │     │
+│  │       │                                                             │     │
+│  │       ▼                                                             │     │
+│  │  DATA_AGENT_RUN (parameterized SQL)                                 │     │
+│  │       │                                                             │     │
+│  │       ├── Cortex Search (DIAGRAMS_SEARCH)                           │     │
+│  │       │   └── snowflake-arctic-embed-m-v1.5 (embeddings)            │     │
+│  │       │                                                             │     │
+│  │       └── LLM Orchestration (auto-selected model)                   │     │
+│  │            └── Generates source-cited response                      │     │
+│  │                                                                     │     │
+│  │  Follow-up: conversation history folded into single payload         │     │
+│  │  (DATA_AGENT_RUN requires exactly 1 user message)                   │     │
+│  └─────────────────────────────────────────────────────────────────────┘     │
+│                                                                              │
+│  ┌─────────────────────────────────────────────────────────────────────┐     │
+│  │  Storage Layer                                                      │     │
+│  │                                                                     │     │
+│  │  DIAGRAMS_STAGE          Internal stage, SSE encrypted              │     │
+│  │  DIAGRAMS table          10 columns (see schema below)              │     │
+│  │  DIAGRAMS_SEARCH         Cortex Search Service (incremental)        │     │
+│  │  MANUFACTURING_GPT_AGENT Cortex Agent with search tool              │     │
+│  └─────────────────────────────────────────────────────────────────────┘     │
+│                                                                              │
+│  Data Sovereignty: ALL processing runs inside Snowflake.                     │
+│  No data leaves your account boundary.                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+### Table Schema (DIAGRAMS)
+
+| Column | Type | Description |
+|--------|------|-------------|
+| ID | VARCHAR (PK) | Auto-generated UUID |
+| FILENAME | VARCHAR | Sanitized upload filename |
+| FILE_TYPE | VARCHAR | `image` or `pdf` |
+| STAGE_PATH | VARCHAR | `@DIAGRAMS_STAGE/filename` |
+| EXTRACTED_CONTENT | VARCHAR | OCR text + vision description |
+| DESCRIPTION | VARCHAR | AI-generated summary |
+| UPLOADED_AT | TIMESTAMP_NTZ | Auto-set on insert |
+| EXTRACTED_FIELDS | VARIANT | 9-category structured extraction (v2+) |
+| RELATIONSHIPS | VARIANT | Control loops, process connections (v3) |
+| DOCUMENT_TYPE | VARCHAR | P&ID, PFD, Datasheet, Equipment Drawing, SOP |
+
+### AI_EXTRACT Categories (9 asset types)
+
+| Category | What it extracts |
+|----------|-----------------|
+| Equipment | Vessels, pumps, exchangers with tag numbers |
+| Instruments-Sensors | Transmitters, gauges with measured variables |
+| Controllers | PID controllers with controlled variables |
+| Control Valves | Valves with type and fail position |
+| Manual Valves | Block/isolation valves with line numbers |
+| Pipelines | Line numbers, sizes, specs, services |
+| Motors | Motors with driven equipment |
+| Alarms & Interlocks | Trips, alarms with setpoints and actions |
+| Process Streams | Stream IDs, descriptions, conditions |
+
+### Relationship Extraction (3 types)
+
+| Type | What it maps |
+|------|-------------|
+| Control Loops | Sensor -> Controller -> Final Element chains |
+| Process Connections | Equipment-to-equipment with line number and service |
+| Process Flow Path | Ordered equipment list from inlet to outlet |
+
+### Cortex AI Models Used
+
+| Model | Purpose | Credit Rate |
+|-------|---------|-------------|
+| pixtral-large | Vision/OCR for image analysis | 5.1 credits/1M tokens |
+| llama4-maverick | Chat, extraction, agent orchestration | 1.0 credits/1M tokens |
+| snowflake-arctic-embed-m-v1.5 | Embeddings (auto-managed by Search) | Included in Search |
+
+---
 
 ## Prerequisites
 
-- Snowflake account with Cortex AI enabled
-- `ACCOUNTADMIN` role (for creating EAI and compute pool access)
-- Snowflake CLI (`snow`) v3.14.0+ or use `uvx --from snowflake-cli`
+- Snowflake account with **Cortex AI** enabled
+- `ACCOUNTADMIN` role
+- Python 3.11+ (for local development)
+- Snowflake CLI (`snow`) or `connections.toml` configured
 
-## Setup
+---
 
-### 1. Run the setup SQL
+## Deployment
 
-Execute `setup.sql` in your Snowflake account to create the database, stage, table, and external access integration:
+### Option A: Streamlit in Snowflake (Production)
+
+#### Step 1: Run the setup SQL
+
+Open a Snowsight worksheet and execute `setup_v3.sql`:
 
 ```sql
--- Run in Snowsight or via SnowCLI
-!source setup.sql
+-- Creates: database, stage, table (10 columns), search service,
+-- agent, external access integration, network rule
+-- See setup_v3.sql for full script
 ```
 
-### 2. Configure Snowflake CLI connection
+This creates all Snowflake objects. Run it once per account.
 
-Ensure your `~/.snowflake/connections.toml` has a connection configured:
+#### Step 2: Upload app files to a stage
 
-```toml
-[my_connection]
-account = "YOUR_ACCOUNT"
-user = "YOUR_USER"
-authenticator = "SNOWFLAKE_JWT"
-private_key_file = "/path/to/rsa_key.p8"
-role = "ACCOUNTADMIN"
+```sql
+-- Create a stage for the Streamlit app code
+CREATE STAGE IF NOT EXISTS MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE
+  DIRECTORY = (ENABLE = TRUE)
+  ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE');
 ```
 
-### 3. Update `snowflake.yml`
+Upload the files (via Snowpark, SnowSQL, or Snowsight UI):
+```python
+# Using Snowpark (Python)
+from snowflake.snowpark import Session
+session = Session.builder.config("connection_name", "YOUR_CONNECTION").create()
+session.file.put("streamlit_app_v3.py", "@MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE", auto_compress=False, overwrite=True)
+session.file.put("pyproject.toml", "@MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE", auto_compress=False, overwrite=True)
+```
 
-Edit `snowflake.yml` to match your account settings:
-- `query_warehouse`: Your warehouse name
-- `compute_pool`: Your compute pool (or use `SYSTEM_COMPUTE_POOL_CPU`)
-- `identifier.database` / `identifier.schema`: Where to deploy
+#### Step 3: Create the Streamlit app
 
-### 4. Deploy to SPCS
+```sql
+CREATE STREAMLIT MANUFACTURING_GPT.PUBLIC.MANUFACTURING_GPT
+  FROM @MANUFACTURING_GPT.PUBLIC.STREAMLIT_STAGE
+  MAIN_FILE = 'streamlit_app_v3.py'
+  QUERY_WAREHOUSE = 'SNOW_INTELLIGENCE_DEMO_WH'
+  RUNTIME_NAME = 'SYSTEM$ST_CONTAINER_RUNTIME_PY3_11'
+  COMPUTE_POOL = 'SYSTEM_COMPUTE_POOL_CPU'
+  EXTERNAL_ACCESS_INTEGRATIONS = (PYPI_ACCESS_INTEGRATION)
+  TITLE = 'Manufacturing GPT v3';
+```
+
+#### Step 4: Open the app
+
+Navigate to **Snowsight > Projects > Streamlit > MANUFACTURING_GPT** and open it. The container takes ~60 seconds to provision on first load.
+
+#### Redeploying after code changes
+
+```sql
+-- Upload updated files to stage, then:
+DROP STREAMLIT IF EXISTS MANUFACTURING_GPT.PUBLIC.MANUFACTURING_GPT;
+-- Re-run the CREATE STREAMLIT statement from Step 3
+```
+
+### Option B: Local Development
 
 ```bash
-snow streamlit deploy manufacturing_gpt --connection YOUR_CONNECTION --replace --prune
+# Install dependencies
+pip install streamlit snowflake-snowpark-python snowflake-connector-python openpyxl
+
+# Ensure your connection is configured in ~/.snowflake/connections.toml
+# Then edit manufacturing_gpt_local_v3.py line 117 with your connection name
+
+# Run the app
+streamlit run manufacturing_gpt_local_v3.py --server.port 8503
 ```
 
-Or with `uvx` if your CLI version is below 3.14.0:
+The local version uses `Session.builder.config("connection_name", "YOUR_CONNECTION").create()` instead of `st.connection("snowflake").session()`.
 
-```bash
-uvx --from snowflake-cli snow streamlit deploy manufacturing_gpt --connection YOUR_CONNECTION --replace --prune
-```
-
-## Running Locally
-
-For local development/testing:
-
-```bash
-pip install streamlit snowflake-snowpark-python snowflake-connector-python
-streamlit run manufacturing_gpt_local.py
-```
-
-This uses `Session.builder.config("connection_name", ...)` to authenticate via your local `connections.toml`.
+---
 
 ## File Structure
 
 ```
-├── streamlit_app.py            # SiS entry point (uses st.connection("snowflake"))
-├── manufacturing_gpt_local.py  # Local dev version (uses Session.builder)
-├── snowflake.yml               # Snowflake CLI deployment config
-├── pyproject.toml              # Python dependencies for container runtime
-├── setup.sql                   # One-time Snowflake setup script
-└── README.md
+manufacturing-gpt-repo/
+│
+├── v1 (Basic)
+│   ├── streamlit_app.py                # SiS entry point — direct LLM Q&A
+│   ├── manufacturing_gpt_local.py      # Local dev version
+│   ├── setup.sql                       # Database, stage, table (7 columns)
+│   └── snowflake.yml                   # Deployment config
+│
+├── v2 (Search + Agent + AI_EXTRACT)
+│   ├── streamlit_app_v2.py             # SiS — Cortex Agent + Search
+│   ├── manufacturing_gpt_local_v2.py   # Local dev version
+│   ├── setup_v2.sql                    # Adds: search service, agent, EXTRACTED_FIELDS
+│   └── snowflake_v2.yml                # Deployment config
+│
+├── v3 (Full Feature Set)
+│   ├── streamlit_app_v3.py             # SiS — 9 categories, relationships, Excel
+│   ├── manufacturing_gpt_local_v3.py   # Local dev version
+│   ├── setup_v3.sql                    # Full setup: all objects from scratch
+│   └── snowflake_v3.yml                # Deployment config
+│
+├── Shared
+│   ├── pyproject.toml                  # Python dependencies (openpyxl, snowpark, streamlit)
+│   ├── manufacturing_gpt_architecture.html  # Interactive architecture diagram (v1→v2)
+│   ├── .gitignore
+│   └── README.md                       # This file
 ```
 
-## Key Configuration
+---
 
-| Setting | Value |
-|---------|-------|
-| Chat Model | `llama4-maverick` |
-| Vision Model | `pixtral-large` |
-| Runtime | `SYSTEM$ST_CONTAINER_RUNTIME_PY3_11` |
-| Compute Pool | `SYSTEM_COMPUTE_POOL_CPU` |
+## User Stories (v3)
+
+| ID | Story | Implementation |
+|----|-------|---------------|
+| US-01 | **Asset Register** — Extract all equipment, instruments, valves, piping into structured categories | AI_EXTRACT × 9 categories → EXTRACTED_FIELDS VARIANT |
+| US-02 | **Control Loop Tracing** — Map sensor → controller → final element chains | AI_EXTRACT relationships → RELATIONSHIPS VARIANT |
+| US-03 | **Structured Export** — Export all extracted data to Excel with styled sheets | openpyxl: 9 asset sheets + 2 relationship sheets, duplicate highlighting |
+| US-04 | **Process Flow** — Trace equipment connections and flow paths | Relationship extraction + agent Q&A with source citations |
+| US-05 | **Cross-Diagram Comparison** — Detect duplicate tags across multiple drawings | Yellow highlight in Excel export when same tag appears in multiple documents |
+
+---
+
+## Cost Estimate
+
+### Per Upload (~13 Cortex AI calls)
+
+| Operation | Model | Est. Credits |
+|-----------|-------|-------------|
+| OCR | AI_PARSE_DOCUMENT | ~0.01 |
+| Vision analysis | pixtral-large | ~0.01-0.02 |
+| AI_EXTRACT × 9 categories | llama4-maverick | ~0.01-0.02 |
+| AI_EXTRACT × 3 relationships | llama4-maverick | ~0.005 |
+| Description generation | llama4-maverick | ~0.002 |
+| **Total per upload** | | **~0.04-0.07** |
+
+### Per Question
+
+| Turn | Est. Credits | Notes |
+|------|-------------|-------|
+| Turn 1 (first question) | ~0.02 | Search + LLM |
+| Turn 2 (follow-up) | ~0.03 | Includes Turn 1 history |
+| Turn 3 | ~0.04 | Includes Turn 1+2 history |
+| Excel Export | 0 | Reads pre-extracted data, no AI calls |
+
+### Cost Controls
+
+```sql
+-- Hard monthly cap on Cortex AI credits (account-level)
+ALTER ACCOUNT SET CORTEX_CREDITS_QUOTA = 100;
+
+-- Per-user cap
+ALTER USER my_user SET CORTEX_CREDITS_QUOTA = 50;
+
+-- Reduce search indexing cost (default is 1 minute)
+ALTER CORTEX SEARCH SERVICE MANUFACTURING_GPT.PUBLIC.DIAGRAMS_SEARCH
+  SET TARGET_LAG = '1 hour';
+```
+
+---
+
+## Key Technical Decisions
+
+### Parameterized SQL (Critical Fix)
+
+All Cortex AI function calls use parameterized queries to avoid SQL parsing errors:
+
+```python
+# WRONG — breaks when payload contains quotes, backticks, newlines
+sql = f"SELECT DATA_AGENT_RUN('{agent_name}', '{payload}', TRUE)"
+
+# CORRECT — payload bypasses SQL parser as a bind variable
+sql = "SELECT SNOWFLAKE.CORTEX.DATA_AGENT_RUN(?, ?, TRUE) AS response"
+session.sql(sql, params=[agent_name, payload]).collect()
+```
+
+This is essential for follow-up questions where the payload includes the agent's previous response (which contains markdown formatting, special characters, etc.).
+
+### Multi-Turn Conversation
+
+`DATA_AGENT_RUN` requires exactly one user message. Multi-turn is achieved by folding the full conversation history into a single message:
+
+```python
+context_parts = ["Here is our conversation so far:"]
+for msg in history:
+    role = "User" if msg["role"] == "user" else "Assistant"
+    context_parts.append(f"{role}: {msg['content']}")
+context_parts.append(f"\nNow answer this follow-up question: {current_question}")
+full_text = "\n".join(context_parts)
+```
+
+Payload grows linearly per turn. By turn 5-6, expect 5,000-10,000+ tokens.
+
+### Data Sovereignty
+
+All processing runs inside Snowflake:
+- File storage: internal encrypted stage
+- OCR/Vision: Cortex AI functions
+- Search: Cortex Search Service
+- Chat: Cortex Agent
+- No external API calls, no data egress
+
+---
 
 ## Troubleshooting
 
-**"Failed to get the version of the Streamlit library"**
-- Ensure `pyproject.toml` lists `streamlit>=1.48.0` in dependencies
-- Ensure `PYPI_ACCESS_INTEGRATION` is configured and listed in `snowflake.yml`
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `SQL compilation error: Request is malformed` | f-string SQL with special characters in payload | Use parameterized queries (`params=[...]`) |
+| `Invalid expression [PARSE_JSON('{}')]` | `PARSE_JSON()` used in VALUES clause | Use `INSERT INTO ... SELECT ?, ... PARSE_JSON(?)` with params |
+| `Error parsing JSON: missing comma` | LLM returned malformed JSON from AI_EXTRACT | Handled gracefully — falls back to empty `{}` |
+| `Invalid character / found in sheet title` | openpyxl rejects `/` in Excel sheet names | Use `-` instead of `/` in category labels |
+| `Database does not exist` | Wrong Snowflake connection | Verify `connection_name` in local file or `st.connection` in SiS |
+| Container takes long to start | First load provisions SPCS container | Wait ~60s; subsequent loads are faster |
 
-**Container caches old error state after fix**
-- Drop and redeploy: `DROP STREAMLIT IF EXISTS DB.SCHEMA.APP_NAME;` then deploy again
+---
 
-**Stale files on stage**
-- Use `--prune` flag when deploying to remove old artifacts
+## License
+
+Internal use.

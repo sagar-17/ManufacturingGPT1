@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Manufacturing GPT - Technical Architecture</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #e2e8f0; padding: 40px 20px; }
+  .container { max-width: 1200px; margin: 0 auto; }
+
+  h1 { font-size: 2rem; text-align: center; margin-bottom: 8px; color: #f8fafc; }
+  .subtitle { text-align: center; color: #94a3b8; margin-bottom: 40px; font-size: 0.95rem; }
+
+  .toggle-container { display: flex; justify-content: center; gap: 8px; margin-bottom: 36px; flex-wrap: wrap; }
+  .toggle-btn { padding: 10px 28px; border: 2px solid #334155; border-radius: 8px; background: transparent; color: #94a3b8; cursor: pointer; font-size: 0.9rem; font-weight: 600; transition: all 0.3s; }
+  .toggle-btn.active { background: #6366f1; border-color: #6366f1; color: white; }
+  .toggle-btn:hover:not(.active) { border-color: #6366f1; color: #c7d2fe; }
+
+  .arch-view { display: none; }
+  .arch-view.active { display: block; }
+
+  .section-header { display: flex; align-items: center; gap: 12px; margin: 32px 0 16px 0; }
+  .section-header h2 { font-size: 1.1rem; color: #f8fafc; white-space: nowrap; }
+  .section-header .line { flex: 1; height: 1px; background: #334155; }
+
+  .arch-row { display: flex; gap: 16px; margin-bottom: 16px; align-items: stretch; flex-wrap: wrap; }
+
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; flex: 1; min-width: 220px; }
+  .card.full { flex: none; width: 100%; }
+  .card.highlight { border-color: #6366f1; background: linear-gradient(135deg, #1e293b 0%, #1e1b4b 100%); }
+  .card.new { border-color: #22c55e; position: relative; }
+  .card.new::after { content: 'NEW IN V2'; position: absolute; top: -10px; right: 12px; background: #22c55e; color: #052e16; font-size: 0.65rem; font-weight: 700; padding: 2px 8px; border-radius: 4px; }
+  .card.removed { border-color: #ef4444; opacity: 0.6; position: relative; }
+  .card.removed::after { content: 'REPLACED'; position: absolute; top: -10px; right: 12px; background: #ef4444; color: white; font-size: 0.65rem; font-weight: 700; padding: 2px 8px; border-radius: 4px; }
+  .card.kept { border-color: #3b82f6; position: relative; }
+  .card.kept::after { content: 'RETAINED'; position: absolute; top: -10px; right: 12px; background: #3b82f6; color: white; font-size: 0.65rem; font-weight: 700; padding: 2px 8px; border-radius: 4px; }
+
+  .card-icon { font-size: 1.5rem; margin-bottom: 8px; }
+  .card h3 { font-size: 0.95rem; color: #f8fafc; margin-bottom: 6px; }
+  .card .fn { font-family: 'SF Mono', 'Fira Code', monospace; font-size: 0.75rem; color: #a78bfa; background: #312e81; padding: 2px 8px; border-radius: 4px; display: inline-block; margin-bottom: 8px; }
+  .card p { font-size: 0.8rem; color: #94a3b8; line-height: 1.5; }
+  .card ul { font-size: 0.8rem; color: #94a3b8; line-height: 1.6; padding-left: 16px; }
+
+  .flow-arrow { display: flex; justify-content: center; align-items: center; padding: 8px 0; color: #6366f1; font-size: 1.2rem; }
+  .flow-arrow span { font-size: 0.7rem; color: #94a3b8; margin: 0 12px; letter-spacing: 0.5px; text-transform: uppercase; }
+
+  .flow-row { display: flex; gap: 8px; align-items: center; justify-content: center; flex-wrap: wrap; margin: 16px 0; }
+  .flow-step { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px 16px; text-align: center; min-width: 120px; }
+  .flow-step h4 { font-size: 0.8rem; color: #f8fafc; margin-bottom: 4px; }
+  .flow-step p { font-size: 0.7rem; color: #94a3b8; }
+  .flow-step.new-step { border-color: #22c55e; }
+  .arrow { color: #6366f1; font-size: 1.2rem; }
+
+  .comparison { width: 100%; border-collapse: collapse; margin: 20px 0; }
+  .comparison th { text-align: left; padding: 12px 16px; background: #1e293b; border-bottom: 2px solid #6366f1; color: #c7d2fe; font-size: 0.8rem; text-transform: uppercase; }
+  .comparison td { padding: 12px 16px; border-bottom: 1px solid #1e293b; font-size: 0.82rem; color: #cbd5e1; }
+  .comparison tr:hover td { background: #1e293b; }
+  .v1-col { color: #f87171; }
+  .v2-col { color: #4ade80; }
+
+  .stats-row { display: flex; gap: 16px; justify-content: center; margin: 24px 0; flex-wrap: wrap; }
+  .stat { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px 28px; text-align: center; }
+  .stat .num { font-size: 1.8rem; font-weight: 700; color: #6366f1; }
+  .stat .label { font-size: 0.75rem; color: #94a3b8; margin-top: 4px; }
+
+  .warn-card { background: linear-gradient(135deg, #1e293b, #2d1b1b); border: 1px solid #ef4444; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  .warn-card h3 { color: #fca5a5; font-size: 0.95rem; margin-bottom: 6px; }
+  .warn-card p { color: #94a3b8; font-size: 0.8rem; line-height: 1.5; }
+
+  .data-note { background: #0c4a6e; border: 1px solid #0284c7; border-radius: 10px; padding: 16px 20px; margin: 24px 0; text-align: center; }
+  .data-note p { color: #7dd3fc; font-size: 0.85rem; }
+  .data-note strong { color: #f0f9ff; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Manufacturing GPT</h1>
+  <p class="subtitle">Technical Architecture &amp; v1 &rarr; v2 Refinements</p>
+
+  <div class="toggle-container">
+    <button class="toggle-btn active" onclick="showView('v1')">v1 Architecture</button>
+    <button class="toggle-btn" onclick="showView('v2')">v2 Architecture</button>
+    <button class="toggle-btn" onclick="showView('compare')">v1 &rarr; v2 Comparison</button>
+    <button class="toggle-btn" onclick="showView('objects')">Snowflake Objects</button>
+  </div>
+
+  <!-- ==================== V1 ==================== -->
+  <div id="view-v1" class="arch-view active">
+    <div class="stats-row">
+      <div class="stat"><div class="num">3</div><div class="label">Cortex AI Capabilities</div></div>
+      <div class="stat"><div class="num">2</div><div class="label">AI Models</div></div>
+      <div class="stat"><div class="num">1</div><div class="label">Internal Stage</div></div>
+      <div class="stat"><div class="num">0</div><div class="label">Search / Agent</div></div>
+    </div>
+
+    <div class="section-header"><h2>User Interface Layer</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card highlight full">
+        <div class="card-icon">🖥️</div>
+        <h3>Streamlit App (SPCS Container Runtime)</h3>
+        <div class="fn">streamlit_app.py &rarr; st.connection("snowflake")</div>
+        <p>File uploader, chat interface, suggested questions (5 categories &times; 2 = 10 questions), diagram management sidebar. Runs on SYSTEM$ST_CONTAINER_RUNTIME_PY3_11 with SYSTEM_COMPUTE_POOL_CPU.</p>
+      </div>
+    </div>
+
+    <div class="flow-arrow">&#9660; <span>Upload &amp; Query</span> &#9660;</div>
+
+    <div class="section-header"><h2>AI Processing Layer</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card">
+        <div class="card-icon">📄</div>
+        <h3>OCR Extraction</h3>
+        <div class="fn">SNOWFLAKE.CORTEX.AI_PARSE_DOCUMENT()</div>
+        <p>Reads text from P&amp;ID images and PDFs. Extracts equipment tags, labels, and annotations as raw text. Works on both image and PDF formats via TO_FILE().</p>
+      </div>
+      <div class="card">
+        <div class="card-icon">👁️</div>
+        <h3>Vision Analysis</h3>
+        <div class="fn">SNOWFLAKE.CORTEX.AI_COMPLETE('pixtral-large', ...)</div>
+        <p>Analyzes visual layout, equipment connections, flow direction, and recognized symbols in the staged file via TO_FILE(). Used for images only.</p>
+      </div>
+      <div class="card">
+        <div class="card-icon">💬</div>
+        <h3>Chat Completion</h3>
+        <div class="fn">SNOWFLAKE.CORTEX.COMPLETE('llama4-maverick', ...)</div>
+        <p>Conversational Q&amp;A. System prompt manually built by concatenating ALL extracted diagram content + chat history. Single prompt, no retrieval.</p>
+      </div>
+    </div>
+
+    <div class="flow-arrow">&#9660; <span>Read / Write</span> &#9660;</div>
+
+    <div class="section-header"><h2>Storage Layer</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card">
+        <div class="card-icon">📦</div>
+        <h3>DIAGRAMS_STAGE</h3>
+        <div class="fn">Internal Stage &middot; Directory Enabled &middot; SSE Encryption</div>
+        <p>Stores uploaded P&amp;ID files (PNG, JPG, PDF). Referenced via TO_FILE() by AI functions. Files never leave Snowflake.</p>
+      </div>
+      <div class="card">
+        <div class="card-icon">🗃️</div>
+        <h3>DIAGRAMS Table</h3>
+        <div class="fn">ID, FILENAME, FILE_TYPE, STAGE_PATH, EXTRACTED_CONTENT, DESCRIPTION, UPLOADED_AT</div>
+        <p>Metadata + full extracted text. All content loaded into the chat prompt on every query regardless of relevance.</p>
+      </div>
+    </div>
+
+    <div class="section-header"><h2>v1 Data Flow: Upload Pipeline</h2><div class="line"></div></div>
+    <div class="flow-row">
+      <div class="flow-step"><h4>File Upload</h4><p>PNG/JPG/PDF via Streamlit</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Stage File</h4><p>session.file.put() &rarr; @DIAGRAMS_STAGE</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>OCR Extract</h4><p>AI_PARSE_DOCUMENT &rarr; raw text</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Vision Describe</h4><p>pixtral-large &rarr; layout analysis</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Save Metadata</h4><p>INSERT INTO DIAGRAMS</p></div>
+    </div>
+
+    <div class="section-header"><h2>v1 Data Flow: Chat Pipeline</h2><div class="line"></div></div>
+    <div class="flow-row">
+      <div class="flow-step"><h4>User Question</h4><p>Chat input or suggested Q</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Load ALL Diagrams</h4><p>SELECT * FROM DIAGRAMS (every row, every time)</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Build Prompt</h4><p>System + all content + history (manual concat)</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>LLM Call</h4><p>COMPLETE('llama4-maverick') single shot</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Display Response</h4><p>Markdown rendering</p></div>
+    </div>
+
+    <div class="section-header"><h2>v1 Limitations</h2><div class="line"></div></div>
+    <div class="warn-card">
+      <h3>&#9888;&#65039; Context Window Ceiling</h3>
+      <p>All diagram content concatenated into one prompt. With 10+ diagrams, the prompt exceeds model context limits and degrades response quality.</p>
+    </div>
+    <div class="warn-card">
+      <h3>&#9888;&#65039; No Structured Data</h3>
+      <p>OCR produces a wall of text. No way to filter, compare, or query specific equipment tags, valve types, or instrument IDs across diagrams.</p>
+    </div>
+    <div class="warn-card">
+      <h3>&#9888;&#65039; Brittle Prompt Code</h3>
+      <p>~30 lines of manual prompt building, history concatenation, and quote escaping. No built-in orchestration, tool use, or multi-step reasoning.</p>
+    </div>
+  </div>
+
+  <!-- ==================== V2 ==================== -->
+  <div id="view-v2" class="arch-view">
+    <div class="stats-row">
+      <div class="stat"><div class="num">5</div><div class="label">Cortex AI Capabilities</div></div>
+      <div class="stat"><div class="num">1</div><div class="label">Cortex Agent</div></div>
+      <div class="stat"><div class="num">1</div><div class="label">Cortex Search Service</div></div>
+      <div class="stat"><div class="num">1</div><div class="label">Internal Stage</div></div>
+    </div>
+
+    <div class="section-header"><h2>Interface Layer</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card highlight full">
+        <div class="card-icon">🖥️</div>
+        <h3>Streamlit App v2 (SPCS Container Runtime)</h3>
+        <div class="fn">streamlit_app_v2.py &rarr; st.connection("snowflake")</div>
+        <p>Same UI as v1 + structured equipment data panel (AI_EXTRACT results displayed as filterable cards). Chat now powered by Cortex Agent instead of raw COMPLETE. v2 badge and "Powered by" subtitle.</p>
+      </div>
+    </div>
+
+    <div class="flow-arrow">&#9660; <span>Upload &amp; Query</span> &#9660;</div>
+
+    <div class="section-header"><h2>AI Processing Layer &mdash; Upload</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card">
+        <div class="card-icon">📄</div>
+        <h3>OCR Extraction</h3>
+        <div class="fn">SNOWFLAKE.CORTEX.AI_PARSE_DOCUMENT()</div>
+        <p>Same as v1. Reads text from P&amp;ID images and PDFs via TO_FILE(). Produces raw text with equipment tags and labels.</p>
+      </div>
+      <div class="card">
+        <div class="card-icon">👁️</div>
+        <h3>Vision Analysis</h3>
+        <div class="fn">SNOWFLAKE.CORTEX.AI_COMPLETE('pixtral-large', ...)</div>
+        <p>Same as v1. Describes visual layout, flow direction, equipment connections, and recognized symbols.</p>
+      </div>
+      <div class="card new">
+        <div class="card-icon">🔬</div>
+        <h3>Structured Extraction</h3>
+        <div class="fn">SNOWFLAKE.CORTEX.AI_EXTRACT(file =>, responseFormat =>)</div>
+        <p>Extracts 6 structured fields as JSON: equipment_tags, valve_types, instrument_tags, safety_devices, flow_direction, system_type. Stored as VARIANT column.</p>
+      </div>
+    </div>
+
+    <div class="flow-arrow">&#9660; <span>Index &amp; Store</span> &#9660;</div>
+
+    <div class="section-header"><h2>Retrieval Layer</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card new">
+        <div class="card-icon">🔍</div>
+        <h3>Cortex Search Service</h3>
+        <div class="fn">DIAGRAMS_SEARCH &middot; ON EXTRACTED_CONTENT &middot; TARGET_LAG = '1 minute'</div>
+        <p>Embedding model: snowflake-arctic-embed-m-v1.5 (auto). Hybrid search: vector similarity + keyword matching + neural reranking. Incremental refresh. Only retrieves relevant chunks, not all content.</p>
+      </div>
+      <div class="card new">
+        <div class="card-icon">🤖</div>
+        <h3>Cortex Agent</h3>
+        <div class="fn">MANUFACTURING_GPT_AGENT &rarr; DATA_AGENT_RUN()</div>
+        <p>Managed AI agent with tool calling. Uses diagram_search tool (Cortex Search) to retrieve relevant content. Handles reasoning, multi-step queries, and response generation. Invoked via parameterized SQL.</p>
+      </div>
+    </div>
+
+    <div class="flow-arrow">&#9660; <span>Read / Write</span> &#9660;</div>
+
+    <div class="section-header"><h2>Storage Layer</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card">
+        <div class="card-icon">📦</div>
+        <h3>DIAGRAMS_STAGE</h3>
+        <div class="fn">Internal Stage &middot; Directory Enabled &middot; SSE Encryption</div>
+        <p>Same as v1. Stores uploaded P&amp;ID files. Referenced via TO_FILE() by AI functions.</p>
+      </div>
+      <div class="card">
+        <div class="card-icon">🗃️</div>
+        <h3>DIAGRAMS Table (Enhanced)</h3>
+        <div class="fn">+ EXTRACTED_FIELDS VARIANT column</div>
+        <p>v1 columns + new EXTRACTED_FIELDS VARIANT column storing structured JSON from AI_EXTRACT. Enables programmatic querying of equipment data.</p>
+      </div>
+    </div>
+
+    <div class="section-header"><h2>v2 Data Flow: Upload Pipeline</h2><div class="line"></div></div>
+    <div class="flow-row">
+      <div class="flow-step"><h4>File Upload</h4><p>PNG/JPG/PDF via Streamlit</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Stage File</h4><p>session.file.put() &rarr; @DIAGRAMS_STAGE</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>OCR + Vision</h4><p>AI_PARSE_DOCUMENT + pixtral-large</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step new-step"><h4>AI_EXTRACT</h4><p>Structured fields &rarr; VARIANT</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Save + Index</h4><p>INSERT &rarr; auto-indexed by Search Service</p></div>
+    </div>
+
+    <div class="section-header"><h2>v2 Data Flow: Chat Pipeline</h2><div class="line"></div></div>
+    <div class="flow-row">
+      <div class="flow-step"><h4>User Question</h4><p>Chat input or suggested Q</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step new-step"><h4>Cortex Agent</h4><p>DATA_AGENT_RUN() with parameterized SQL</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step new-step"><h4>Tool: Search</h4><p>Agent calls diagram_search (Cortex Search)</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step new-step"><h4>Reason + Generate</h4><p>Agent synthesizes from retrieved chunks</p></div>
+      <div class="arrow">&rarr;</div>
+      <div class="flow-step"><h4>Display Response</h4><p>Markdown + structured cards</p></div>
+    </div>
+
+    <div class="data-note">
+      <p><strong>Data Sovereignty:</strong> All processing (LLMs, Search, Agent) runs inside Snowflake. No data leaves Snowflake's network. No external API calls. Complete data isolation.</p>
+    </div>
+  </div>
+
+  <!-- ==================== COMPARISON ==================== -->
+  <div id="view-compare" class="arch-view">
+    <div class="section-header"><h2>v1 &rarr; v2 Refinements</h2><div class="line"></div></div>
+    <table class="comparison">
+      <thead>
+        <tr><th>Aspect</th><th>v1</th><th>v2</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Chat Orchestration</strong></td>
+          <td class="v1-col">Manual prompt building (~30 lines). Concatenate all content + history into one COMPLETE() call.</td>
+          <td class="v2-col">Cortex Agent (DATA_AGENT_RUN). Managed orchestration with tool calling, multi-step reasoning.</td>
+        </tr>
+        <tr>
+          <td><strong>Content Retrieval</strong></td>
+          <td class="v1-col">SELECT * FROM DIAGRAMS every time. All content loaded regardless of relevance.</td>
+          <td class="v2-col">Cortex Search Service (hybrid vector + keyword + neural reranking). Only relevant chunks retrieved.</td>
+        </tr>
+        <tr>
+          <td><strong>Structured Data</strong></td>
+          <td class="v1-col">None. Raw OCR text only.</td>
+          <td class="v2-col">AI_EXTRACT produces 6 structured JSON fields stored as VARIANT. Filterable equipment cards in UI.</td>
+        </tr>
+        <tr>
+          <td><strong>Scalability</strong></td>
+          <td class="v1-col">Hits context window ceiling at ~10 diagrams.</td>
+          <td class="v2-col">Search-based retrieval scales to thousands of diagrams.</td>
+        </tr>
+        <tr>
+          <td><strong>Follow-up Questions</strong></td>
+          <td class="v1-col">Manual history concatenation in prompt string.</td>
+          <td class="v2-col">History folded into single agent message via parameterized SQL (avoids escaping bugs).</td>
+        </tr>
+        <tr>
+          <td><strong>Embedding Model</strong></td>
+          <td class="v1-col">None.</td>
+          <td class="v2-col">snowflake-arctic-embed-m-v1.5 (auto-managed by Search Service).</td>
+        </tr>
+        <tr>
+          <td><strong>Index Refresh</strong></td>
+          <td class="v1-col">N/A.</td>
+          <td class="v2-col">Incremental refresh with TARGET_LAG = 1 minute. New diagrams searchable within 60 seconds.</td>
+        </tr>
+        <tr>
+          <td><strong>AI Models Used</strong></td>
+          <td class="v1-col">pixtral-large (vision), llama4-maverick (chat)</td>
+          <td class="v2-col">pixtral-large (vision), llama4-maverick (agent), snowflake-arctic-embed-m-v1.5 (embeddings)</td>
+        </tr>
+        <tr>
+          <td><strong>Cortex Functions</strong></td>
+          <td class="v1-col">AI_PARSE_DOCUMENT, AI_COMPLETE, COMPLETE</td>
+          <td class="v2-col">AI_PARSE_DOCUMENT, AI_COMPLETE, AI_EXTRACT, Cortex Search, DATA_AGENT_RUN</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="section-header"><h2>What Changed</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card removed">
+        <h3>COMPLETE('llama4-maverick', prompt)</h3>
+        <p>Direct LLM call with manually concatenated prompt. Replaced by Cortex Agent which handles orchestration, tool use, and reasoning automatically.</p>
+      </div>
+      <div class="card new">
+        <h3>Cortex Agent + Search</h3>
+        <p>Agent decides which tools to call, retrieves relevant content via Cortex Search, and generates responses with multi-step reasoning.</p>
+      </div>
+    </div>
+    <div class="arch-row">
+      <div class="card kept">
+        <h3>AI_PARSE_DOCUMENT (OCR)</h3>
+        <p>Retained as-is. Still the best way to extract text from P&amp;ID images and PDFs.</p>
+      </div>
+      <div class="card kept">
+        <h3>AI_COMPLETE('pixtral-large')</h3>
+        <p>Retained as-is. Vision model for analyzing visual layout and equipment connections.</p>
+      </div>
+      <div class="card new">
+        <h3>AI_EXTRACT (Structured)</h3>
+        <p>New addition. Produces queryable JSON fields for equipment tags, valve types, instruments, safety devices.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== OBJECTS ==================== -->
+  <div id="view-objects" class="arch-view">
+    <div class="section-header"><h2>Database &amp; Schema</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card full">
+        <h3>MANUFACTURING_GPT.PUBLIC</h3>
+        <div class="fn">Database: MANUFACTURING_GPT &middot; Schema: PUBLIC &middot; Warehouse: SNOW_INTELLIGENCE_DEMO_WH</div>
+        <p>All objects live in a single database and schema. Warehouse used for all compute operations.</p>
+      </div>
+    </div>
+
+    <div class="section-header"><h2>Stage</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card">
+        <div class="card-icon">📦</div>
+        <h3>@DIAGRAMS_STAGE</h3>
+        <div class="fn">TYPE = INTERNAL &middot; DIRECTORY = ENABLED &middot; ENCRYPTION = SSE</div>
+        <p>Stores uploaded P&amp;ID files. Referenced by AI functions via TO_FILE('@MANUFACTURING_GPT.PUBLIC.DIAGRAMS_STAGE', 'filename').</p>
+      </div>
+    </div>
+
+    <div class="section-header"><h2>Table</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card">
+        <div class="card-icon">🗃️</div>
+        <h3>DIAGRAMS</h3>
+        <div class="fn">8 columns (v2)</div>
+        <ul>
+          <li><strong>ID</strong> &mdash; INT AUTOINCREMENT (primary key)</li>
+          <li><strong>FILENAME</strong> &mdash; VARCHAR</li>
+          <li><strong>FILE_TYPE</strong> &mdash; VARCHAR</li>
+          <li><strong>STAGE_PATH</strong> &mdash; VARCHAR</li>
+          <li><strong>EXTRACTED_CONTENT</strong> &mdash; VARCHAR (OCR + vision text)</li>
+          <li><strong>DESCRIPTION</strong> &mdash; VARCHAR</li>
+          <li><strong>UPLOADED_AT</strong> &mdash; TIMESTAMP_NTZ</li>
+          <li><strong>EXTRACTED_FIELDS</strong> &mdash; VARIANT (v2: structured JSON from AI_EXTRACT)</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="section-header"><h2>Cortex Search Service</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card new">
+        <div class="card-icon">🔍</div>
+        <h3>DIAGRAMS_SEARCH</h3>
+        <div class="fn">Status: ACTIVE &middot; Rows indexed: 2 &middot; Embedding: snowflake-arctic-embed-m-v1.5</div>
+        <ul>
+          <li><strong>ON</strong>: EXTRACTED_CONTENT</li>
+          <li><strong>ATTRIBUTES</strong>: FILENAME, FILE_TYPE</li>
+          <li><strong>TARGET_LAG</strong>: 1 minute (incremental refresh)</li>
+          <li><strong>Search type</strong>: Hybrid (vector + keyword + neural reranking)</li>
+          <li><strong>Source table</strong>: MANUFACTURING_GPT.PUBLIC.DIAGRAMS</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="section-header"><h2>Cortex Agent</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card new">
+        <div class="card-icon">🤖</div>
+        <h3>MANUFACTURING_GPT_AGENT</h3>
+        <div class="fn">Invoked via SNOWFLAKE.CORTEX.DATA_AGENT_RUN()</div>
+        <ul>
+          <li><strong>Tool</strong>: diagram_search &rarr; DIAGRAMS_SEARCH (Cortex Search)</li>
+          <li><strong>LLM</strong>: llama4-maverick</li>
+          <li><strong>Constraint</strong>: Exactly one user message per call</li>
+          <li><strong>Multi-turn</strong>: History folded into single message via parameterized SQL</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="section-header"><h2>External Access</h2><div class="line"></div></div>
+    <div class="arch-row">
+      <div class="card">
+        <div class="card-icon">🌐</div>
+        <h3>PYPI_ACCESS_INTEGRATION</h3>
+        <div class="fn">Network Rule: PYPI_NETWORK_RULE</div>
+        <p>Egress only to pypi.org and files.pythonhosted.org for installing Python packages in SPCS container runtime.</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+function showView(view) {
+  document.querySelectorAll('.arch-view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.toggle-btn').forEach(b => b.classList.remove('active'));
+  const viewMap = { v1: 'view-v1', v2: 'view-v2', compare: 'view-compare', objects: 'view-objects' };
+  document.getElementById(viewMap[view]).classList.add('active');
+  event.target.classList.add('active');
+}
+</script>
+</body>
+</html>
