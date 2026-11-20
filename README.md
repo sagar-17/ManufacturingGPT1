@@ -32,10 +32,10 @@ An AI-powered engineering document assistant built on **Snowflake Cortex AI**. U
 │  │                                                                     │     │
 │  │  1. PUT file → @DIAGRAMS_STAGE                                      │     │
 │  │  2. AI_PARSE_DOCUMENT (OCR)      → raw text                         │     │
-│  │  3. AI_COMPLETE + pixtral-large  → visual layout description        │     │
+│  │  3. AI_COMPLETE + llama4-maverick → visual layout description       │     │
 │  │  4. AI_EXTRACT × 9 categories   → EXTRACTED_FIELDS (VARIANT)       │     │
 │  │  5. AI_EXTRACT × 3 relationships→ RELATIONSHIPS (VARIANT)          │     │
-│  │  6. AI_COMPLETE (description)    → DESCRIPTION column               │     │
+│  │  6. User-entered description     → DESCRIPTION column               │     │
 │  │  7. INSERT → DIAGRAMS table      → triggers Cortex Search indexing  │     │
 │  └─────────────────────────────────────────────────────────────────────┘     │
 │                                                                              │
@@ -79,7 +79,7 @@ An AI-powered engineering document assistant built on **Snowflake Cortex AI**. U
 | FILENAME | VARCHAR | Sanitized upload filename |
 | FILE_TYPE | VARCHAR | `image` or `pdf` |
 | STAGE_PATH | VARCHAR | `@DIAGRAMS_STAGE/filename` |
-| EXTRACTED_CONTENT | VARCHAR | OCR text + vision description |
+| EXTRACTED_CONTENT | VARCHAR | Extracted tags/relationships summary + OCR text + vision description (indexed by Cortex Search) |
 | DESCRIPTION | VARCHAR | AI-generated summary |
 | UPLOADED_AT | TIMESTAMP_NTZ | Auto-set on insert |
 | EXTRACTED_FIELDS | VARIANT | 9-category structured extraction (v2+) |
@@ -110,11 +110,15 @@ An AI-powered engineering document assistant built on **Snowflake Cortex AI**. U
 
 ### Cortex AI Models Used
 
-| Model | Purpose | Credit Rate |
-|-------|---------|-------------|
-| pixtral-large | Vision/OCR for image analysis | 5.1 credits/1M tokens |
-| llama4-maverick | Chat, extraction, agent orchestration | 1.0 credits/1M tokens |
-| snowflake-arctic-embed-m-v1.5 | Embeddings (auto-managed by Search) | Included in Search |
+| Function / Model | Purpose |
+|-------|---------|
+| AI_PARSE_DOCUMENT | OCR text from images and PDFs (Snowflake-managed model) |
+| AI_COMPLETE + llama4-maverick | Visual layout description of image uploads (`VISION_MODEL`) |
+| AI_EXTRACT | 9 asset categories + 3 relationship types (Snowflake-managed model) |
+| Cortex Agent (`orchestration: auto`) | Chat answers; Snowflake selects the model |
+| snowflake-arctic-embed-m-v1.5 | Embeddings (managed by Cortex Search) |
+
+To try a different vision model, change `VISION_MODEL` near the top of the app file.
 
 ---
 
@@ -133,12 +137,12 @@ An AI-powered engineering document assistant built on **Snowflake Cortex AI**. U
 
 #### Step 1: Run the setup SQL
 
-Open a Snowsight worksheet and execute `setup_v3.sql`:
+Open a Snowsight worksheet and execute `setup.sql`:
 
 ```sql
 -- Creates: database, stage, table (10 columns), search service,
 -- agent, external access integration, network rule
--- See setup_v3.sql for full script
+-- See setup.sql for full script
 ```
 
 This creates all Snowflake objects. Run it once per account.
@@ -233,16 +237,16 @@ manufacturing-gpt-repo/
 
 ## Cost Estimate
 
-### Per Upload (~13 Cortex AI calls)
+### Per Upload (4 Cortex AI calls for images, 3 for PDFs)
 
-| Operation | Model | Est. Credits |
-|-----------|-------|-------------|
-| OCR | AI_PARSE_DOCUMENT | ~0.01 |
-| Vision analysis | pixtral-large | ~0.01-0.02 |
-| AI_EXTRACT × 9 categories | llama4-maverick | ~0.01-0.02 |
-| AI_EXTRACT × 3 relationships | llama4-maverick | ~0.005 |
-| Description generation | llama4-maverick | ~0.002 |
-| **Total per upload** | | **~0.04-0.07** |
+| Operation | Function / Model |
+|-----------|-------|
+| OCR | AI_PARSE_DOCUMENT |
+| Vision analysis (images only) | AI_COMPLETE + llama4-maverick |
+| 9 asset categories (one call) | AI_EXTRACT |
+| 3 relationship types (one call) | AI_EXTRACT |
+
+Actual credits depend on page count and token volume; see the Snowflake Service Consumption Table for current rates, and `SNOWFLAKE.ACCOUNT_USAGE.CORTEX_FUNCTIONS_USAGE_HISTORY` for measured usage.
 
 ### Per Question
 
@@ -301,6 +305,12 @@ full_text = "\n".join(context_parts)
 
 Payload grows linearly per turn. By turn 5-6, expect 5,000-10,000+ tokens.
 
+### Grounded Extraction
+
+`AI_EXTRACT` prompts contain **no example tags**. Earlier prompts included examples such as `P-101` or `FT-101 → FIC-101 → FV-101`, and the model copied them into its output (e.g. `PAHH-301 … PAHH-330`) instead of reading the drawing. Each prompt now asks only for tags printed on the drawing and to answer `None` otherwise. Results are normalized before saving: values are split on `;`, `None` is dropped, and duplicates are removed, which also collapses runaway repetition.
+
+The clean extracted tags are also prepended to `EXTRACTED_CONTENT`, so Cortex Search and the agent can see them. OCR text from low-resolution drawings is often garbled.
+
 ### Data Sovereignty
 
 All processing runs inside Snowflake:
@@ -322,6 +332,9 @@ All processing runs inside Snowflake:
 | `Invalid character / found in sheet title` | openpyxl rejects `/` in Excel sheet names | Use `-` instead of `/` in category labels |
 | `Database does not exist` | Wrong Snowflake connection | Verify `connection_name` in local file or `st.connection` in SiS |
 | Container takes long to start | First load provisions SPCS container | Wait ~60s; subsequent loads are faster |
+| Excel / tabs show sequential fake tags (`PIC-101, PIC-102, …`) | Document was processed with the old example-based prompts | Delete the document (✕ in sidebar) and re-upload it |
+| Agent cites garbled text (`AMUCHA`, `PHOCESS`) | Low-resolution image; OCR misread it | Upload a higher-resolution scan or PDF; the agent also uses the extracted tags section |
+| Same file appears twice | Uploads don't de-duplicate | Delete the older entry with ✕ |
 
 ---
 

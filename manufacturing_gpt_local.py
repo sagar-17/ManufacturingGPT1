@@ -48,7 +48,7 @@ STAGE = "DIAGRAMS_STAGE"
 TABLE = "DIAGRAMS"
 SEARCH_SERVICE = "DIAGRAMS_SEARCH"
 AGENT_NAME = "MANUFACTURING_GPT_AGENT"
-VISION_MODEL = "pixtral-large"
+VISION_MODEL = "llama4-maverick"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".webp", ".tif"}
 PDF_EXTENSIONS = {".pdf"}
@@ -56,23 +56,30 @@ PDF_EXTENSIONS = {".pdf"}
 DOCUMENT_TYPES = ["P&ID", "PFD", "Equipment Drawing", "Datasheet", "SOP", "Other"]
 
 # ── Expanded AI_EXTRACT schema (US-01, US-03, US-04) ──
+# Prompts deliberately contain no example tags: AI_EXTRACT copied example tags
+# (P-101, FT-101 ...) into its output instead of reading the drawing.
+_GROUNDING = ("Use only tags and labels printed on this drawing, exactly as printed. "
+              "Separate items with a semicolon. If none are shown, answer None.")
+
 AI_EXTRACT_SCHEMA = {
-    "equipment": "List all equipment with tag number, name, and type (e.g., P-101 Centrifugal Pump, V-201 Flash Drum, E-301 Shell & Tube Heat Exchanger)",
-    "instruments_sensors": "List all instruments and sensors with tag number and measured variable (e.g., FT-101 Flow Transmitter, TI-202 Temperature Indicator, PT-301 Pressure Transmitter)",
-    "controllers": "List all controllers with tag number and controlled variable (e.g., FIC-101 Flow Controller, TIC-202 Temperature Controller, PIC-301 Pressure Controller)",
-    "control_valves": "List all control valves with tag number, type, and fail position (e.g., FV-101 Globe Valve Fail-Closed, TV-202 Butterfly Valve Fail-Open)",
-    "manual_valves": "List all manual valves with tag number, type, and line number (e.g., HV-101 Gate Valve on Line 6\"-P-101)",
-    "pipelines": "List all pipelines with line number, size, spec, and service (e.g., 6\"-P-101-A1A-CS Ammonia Liquid)",
-    "motors": "List all motors with tag number and driven equipment (e.g., M-101A driving P-101A)",
-    "alarms_interlocks": "List all alarms, trips, and interlocks with tag, type, setpoint, and action (e.g., PAHH-301 High-High Pressure Alarm at 15 barg, ESD-001 Emergency Shutdown)",
-    "process_streams": "List all process streams with ID, description, and conditions if shown (e.g., Stream 1: Ammonia Feed, 25°C, 10 barg)",
+    "equipment": f"Which equipment items (vessels, tanks, columns, pumps, compressors, heat exchangers, coolers, evaporators, filters) are labeled on this drawing? Give tag number and name. {_GROUNDING}",
+    "instruments_sensors": f"Which instruments and sensors (transmitters, indicators, gauges, switches) are labeled? Give tag number and measured variable. {_GROUNDING}",
+    "controllers": f"Which controllers are labeled? Give tag number and controlled variable. {_GROUNDING}",
+    "control_valves": f"Which control valves are labeled? Give tag number, and valve type and fail position if printed. {_GROUNDING}",
+    "manual_valves": f"Which manual, block, or isolation valves are labeled? Give tag number and line number if printed. {_GROUNDING}",
+    "pipelines": f"Which pipeline line numbers are printed? Give line number, and size, spec, and service if printed. {_GROUNDING}",
+    "motors": f"Which motors are labeled? Give tag number and driven equipment if shown. {_GROUNDING}",
+    "alarms_interlocks": f"Which alarms, trips, and interlocks are labeled? Give tag, and setpoint and action if printed. {_GROUNDING}",
+    "process_streams": f"Which process streams are labeled? Give stream ID or name, and conditions if printed. {_GROUNDING}",
 }
 
 RELATIONSHIP_EXTRACT_SCHEMA = {
-    "control_loops": "List all control loops showing sensor → controller → final element (e.g., FT-101 → FIC-101 → FV-101 for flow control)",
-    "process_connections": "List all equipment-to-equipment connections with line number and service (e.g., V-201 → P-101A via 6\"-P-101 Ammonia Liquid)",
-    "process_flow_path": "Describe the main process flow path from inlet to outlet, listing equipment in order",
+    "control_loops": f"Which control loops are drawn, written as sensor tag -> controller tag -> final element tag? {_GROUNDING}",
+    "process_connections": f"Which equipment-to-equipment connections are drawn, written as from tag -> to tag, with line number or service if printed? {_GROUNDING}",
+    "process_flow_path": "Describe the main process flow from inlet to outlet as an ordered sequence of equipment tags or names printed on the drawing, joined with ->. If it cannot be determined, answer None.",
 }
+
+MAX_ITEMS_PER_FIELD = 200
 
 # ── Asset category display config ──
 ASSET_CATEGORIES = {
@@ -197,6 +204,35 @@ Do NOT modify, correct, or reformat any engineering tags or identifiers."""
     return combined if combined else ""
 
 
+def _normalize_extraction(parsed):
+    """Turn AI_EXTRACT values into clean lists: split on ';', drop 'None', dedupe.
+
+    Dedupe also collapses the runaway repetition the model sometimes produces.
+    process_flow_path stays a single string because its order is the content.
+    """
+    if not isinstance(parsed, dict):
+        return {}
+    cleaned = {}
+    for key, value in parsed.items():
+        if key == "process_flow_path":
+            text = value if isinstance(value, str) else " -> ".join(map(str, value or []))
+            cleaned[key] = "" if text.strip().lower() in ("", "none", "n/a") else text.strip()
+            continue
+        if isinstance(value, str):
+            parts = value.split(";")
+        elif isinstance(value, list):
+            parts = [p if isinstance(p, str) else json.dumps(p) for p in value]
+        else:
+            parts = []
+        items = []
+        for p in parts:
+            p = p.strip()
+            if p and p.lower() not in ("none", "n/a") and p not in items:
+                items.append(p)
+        cleaned[key] = items[:MAX_ITEMS_PER_FIELD]
+    return cleaned
+
+
 def extract_structured_fields(session, filename):
     """US-01/US-03: Extract 9 asset categories using AI_EXTRACT."""
     response_format = json.dumps(AI_EXTRACT_SCHEMA)
@@ -214,7 +250,7 @@ def extract_structured_fields(session, filename):
                 parsed = json.loads(raw)
             else:
                 parsed = raw
-            return parsed.get("response", parsed)
+            return _normalize_extraction(parsed.get("response", parsed))
     except Exception as e:
         st.warning(f"AI_EXTRACT (fields): {e}")
     return {}
@@ -237,15 +273,37 @@ def extract_relationships(session, filename):
                 parsed = json.loads(raw)
             else:
                 parsed = raw
-            return parsed.get("response", parsed)
+            return _normalize_extraction(parsed.get("response", parsed))
     except Exception as e:
         st.warning(f"AI_EXTRACT (relationships): {e}")
     return {}
 
 
 # ── Database Operations ──
+def format_extraction_for_search(extracted_fields, relationships):
+    """Render AI_EXTRACT output as text so Cortex Search (and the agent) can see
+    the clean tags; OCR text from low-resolution drawings is often garbled."""
+    lines = []
+    for cat, config in ASSET_CATEGORIES.items():
+        items = (extracted_fields or {}).get(cat) or []
+        if items:
+            lines.append(f"{config['label']}: " + "; ".join(map(str, items)))
+    for key, label in [("control_loops", "Control Loops"),
+                       ("process_connections", "Process Connections"),
+                       ("process_flow_path", "Process Flow Path")]:
+        value = (relationships or {}).get(key)
+        if isinstance(value, list):
+            value = "; ".join(map(str, value))
+        if value:
+            lines.append(f"{label}: {value}")
+    if not lines:
+        return ""
+    return "=== EXTRACTED TAGS AND RELATIONSHIPS ===\n" + "\n".join(lines) + "\n\n"
+
+
 def save_diagram_metadata(session, filename, file_type, extracted_content,
                           description, extracted_fields, relationships, doc_type):
+    extracted_content = format_extraction_for_search(extracted_fields, relationships) + (extracted_content or "")
     fields_json = json.dumps(extracted_fields) if extracted_fields else '{}'
     rel_json = json.dumps(relationships) if relationships else '{}'
     stage_path = f'@{DATABASE}.{SCHEMA}.{STAGE}/{filename}'
