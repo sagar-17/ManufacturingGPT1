@@ -30,13 +30,16 @@ An AI-powered engineering document assistant built on **Snowflake Cortex AI**. U
 │  ┌────────────────▼────────────────────────────────────────────────────┐     │
 │  │  Upload Pipeline (per document)                                     │     │
 │  │                                                                     │     │
-│  │  1. PUT file → @DIAGRAMS_STAGE                                      │     │
-│  │  2. AI_PARSE_DOCUMENT (OCR)      → raw text                         │     │
-│  │  3. AI_COMPLETE + llama4-maverick → visual layout description       │     │
-│  │  4. AI_EXTRACT × 9 categories   → EXTRACTED_FIELDS (VARIANT)       │     │
-│  │  5. AI_EXTRACT × 3 relationships→ RELATIONSHIPS (VARIANT)          │     │
-│  │  6. User-entered description     → DESCRIPTION column               │     │
-│  │  7. INSERT → DIAGRAMS table      → triggers Cortex Search indexing  │     │
+│  │  1. PUT original file → @DIAGRAMS_STAGE                             │     │
+│  │  2. Prepare pages: images as-is; PDFs per page (scan image or       │     │
+│  │     200-DPI render) + text layer; resolution check                  │     │
+│  │  3. Deep scan: 3×3 overlapping upscaled tiles → @stage/_work/       │     │
+│  │  4. In parallel per page:                                           │     │
+│  │     AI_EXTRACT × 9 categories + relationships (page + each tile)    │     │
+│  │     AI_COMPLETE + llama4-maverick → visual layout description       │     │
+│  │     AI_PARSE_DOCUMENT OCR (only if no PDF text layer)               │     │
+│  │  5. Merge + de-duplicate → EXTRACTED_FIELDS / RELATIONSHIPS         │     │
+│  │  6. INSERT → DIAGRAMS table      → triggers Cortex Search indexing  │     │
 │  └─────────────────────────────────────────────────────────────────────┘     │
 │                                                                              │
 │  ┌─────────────────────────────────────────────────────────────────────┐     │
@@ -194,7 +197,7 @@ DROP STREAMLIT IF EXISTS MANUFACTURING_GPT.PUBLIC.MANUFACTURING_GPT;
 
 ```bash
 # Install dependencies
-pip install streamlit snowflake-snowpark-python snowflake-connector-python openpyxl
+pip install streamlit snowflake-snowpark-python snowflake-connector-python openpyxl pymupdf pillow
 
 # Ensure your connection is configured in ~/.snowflake/connections.toml
 # Then edit manufacturing_gpt_local.py line 117 with your connection name
@@ -237,16 +240,16 @@ manufacturing-gpt-repo/
 
 ## Cost Estimate
 
-### Per Upload (4 Cortex AI calls for images, 3 for PDFs)
+### Per Upload (per page)
 
-| Operation | Function / Model |
-|-----------|-------|
-| OCR | AI_PARSE_DOCUMENT |
-| Vision analysis (images only) | AI_COMPLETE + llama4-maverick |
-| 9 asset categories (one call) | AI_EXTRACT |
-| 3 relationship types (one call) | AI_EXTRACT |
+| Operation | Function / Model | Calls (deep scan on / off) |
+|-----------|-------|------|
+| 9 asset categories | AI_EXTRACT | 10 / 1 (page + 9 tiles) |
+| Relationships | AI_EXTRACT | 10 / 1 |
+| Vision description | AI_COMPLETE + llama4-maverick | 1 |
+| OCR (skipped when the PDF has a text layer) | AI_PARSE_DOCUMENT | 0-1 |
 
-Actual credits depend on page count and token volume; see the Snowflake Service Consumption Table for current rates, and `SNOWFLAKE.ACCOUNT_USAGE.CORTEX_FUNCTIONS_USAGE_HISTORY` for measured usage.
+Deep scan is a toggle on the upload form (default on); a page takes ~30-40 s either way because calls run in parallel. Actual credits depend on page count and token volume; see the Snowflake Service Consumption Table for current rates, and `SNOWFLAKE.ACCOUNT_USAGE.CORTEX_FUNCTIONS_USAGE_HISTORY` for measured usage.
 
 ### Per Question
 
@@ -309,7 +312,21 @@ Payload grows linearly per turn. By turn 5-6, expect 5,000-10,000+ tokens.
 
 `AI_EXTRACT` prompts contain **no example tags**. Earlier prompts included examples such as `P-101` or `FT-101 → FIC-101 → FV-101`, and the model copied them into its output (e.g. `PAHH-301 … PAHH-330`) instead of reading the drawing. Each prompt now asks only for tags printed on the drawing and to answer `None` otherwise. Results are normalized before saving: values are split on `;`, `None` is dropped, and duplicates are removed, which also collapses runaway repetition.
 
-The clean extracted tags are also prepended to `EXTRACTED_CONTENT`, so Cortex Search and the agent can see them. OCR text from low-resolution drawings is often garbled.
+The clean extracted tags are also prepended to `EXTRACTED_CONTENT`, so Cortex Search and the agent can see them. OCR text from low-resolution drawings is often garbled, so OCR output with fewer than 15 real words is discarded.
+
+### Page Preparation and Deep Scan
+
+Measured on a synthetic P&ID with 49 known items (all 9 categories + control loops) and on a real 949 × 772 px scanned P&ID PDF:
+
+| Finding | Evidence | Design decision |
+|---|---|---|
+| `AI_EXTRACT` on a scanned PDF misses most content | Same page: 6 items from the PDF vs 37 from its embedded image | PDFs are split into page images before extraction; a scanned page uses its embedded scan at native resolution |
+| Small instrument/valve bubbles are missed on a whole-sheet pass | Real drawing: 37 items whole-page vs 77 with 3×3 tiles | Deep scan reads overlapping, upscaled tiles and merges them with the whole-page result |
+| `AI_EXTRACT` beats vision LLMs for transcription | Synthetic, full page: AI_EXTRACT 49/49; llama4-maverick 45/49; claude-sonnet-4-5 33/49 (more invented tags) | AI_EXTRACT does the structured extraction; the vision model only writes the layout description |
+| `AI_PARSE_DOCUMENT` OCR returns noise on drawings | Real drawing: `中山 中 田田 H` | The PDF text layer is used when present; noisy OCR is dropped |
+| Source resolution is the hard limit | Synthetic at 949 px: 49/49 (large clean fonts); real 949 px scan: wrong characters (`0301` read as `G301`), and controllers/loops not readable by any method | Upload warns when the long side is < 2000 px; the sidebar flags low-resolution documents |
+
+**For complete extraction, upload the original CAD-exported PDF (vector text) or a scan of at least ~3500 px on the long side (about 300 DPI on A3).**
 
 ### Data Sovereignty
 
@@ -334,6 +351,8 @@ All processing runs inside Snowflake:
 | Container takes long to start | First load provisions SPCS container | Wait ~60s; subsequent loads are faster |
 | Excel / tabs show sequential fake tags (`PIC-101, PIC-102, …`) | Document was processed with the old example-based prompts | Delete the document (✕ in sidebar) and re-upload it |
 | Agent cites garbled text (`AMUCHA`, `PHOCESS`) | Low-resolution image; OCR misread it | Upload a higher-resolution scan or PDF; the agent also uses the extracted tags section |
+| Few instruments/controllers/loops extracted, "Low resolution" warning | Tag text is only a few pixels tall | Upload the CAD PDF or a ≥300 DPI scan; keep Deep scan on |
+| Same tag appears with different characters (`0301-E-042`, `G301-E-042`) | Character misreads on low-resolution scans | Higher-resolution source; `O`/`0` confusions are merged automatically |
 | Same file appears twice | Uploads don't de-duplicate | Delete the older entry with ✕ |
 
 ---

@@ -81,6 +81,18 @@ RELATIONSHIP_EXTRACT_SCHEMA = {
 
 MAX_ITEMS_PER_FIELD = 200
 
+# Page preparation / deep scan
+PDF_RENDER_DPI = 200          # rasterize PDF pages before AI_EXTRACT
+MAX_PDF_PAGES = 10
+MAX_IMAGE_LONG_SIDE = 5000    # cap staged page images
+DEEP_SCAN_GRID = 3            # 3x3 overlapping tiles per page
+TILE_MIN_LONG_SIDE = 1600     # upscale small tiles to at least this
+EXTRACTION_WORKERS = 6        # parallel Cortex calls per upload
+OCR_MIN_WORDS = 15            # below this, OCR output on a drawing is noise
+# Source resolution thresholds (long side, px). An A3 sheet at 300 DPI is ~4960 px.
+LOW_RES_LONG_SIDE = 2000
+GOOD_RES_LONG_SIDE = 3500
+
 # ── Asset category display config ──
 ASSET_CATEGORIES = {
     "equipment": {"label": "Equipment", "icon": "⚙️"},
@@ -150,28 +162,132 @@ def upload_file_to_stage(session, file_bytes, filename):
 
 
 # ── Extraction (US-01, US-02) ──
-def extract_content_from_pdf(session, filename):
+# Pipeline (measured on a ground-truth P&ID and on real uploads):
+#   * PDFs are rasterized per page: AI_EXTRACT on a raw PDF recovered ~84% fewer
+#     items than on the same page as an image, and PDFs previously skipped vision.
+#   * Each page is read once whole and, with deep scan, as 3x3 overlapping
+#     upscaled tiles; small instrument/valve bubbles only come through on tiles.
+#     Whole-page results are always kept, so tiles can only add items.
+#   * A PDF's own text layer is exact, so it is preferred over OCR.
+def _image_to_png_bytes(img):
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def load_pages(file_bytes, ext):
+    """Return (pages, quality). pages: [{'image': PIL.Image (L), 'text': str}]."""
+    from PIL import Image
+
+    pages, source_long_sides, vector = [], [], False
+    if ext in PDF_EXTENSIONS:
+        import fitz  # PyMuPDF
+
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        for page in list(doc)[:MAX_PDF_PAGES]:
+            text = page.get_text().strip()
+            embedded = [doc.extract_image(i[0]) for i in page.get_images()]
+            if text or not embedded:
+                vector = True
+            else:
+                source_long_sides.append(max(max(e["width"], e["height"]) for e in embedded))
+            if not text and len(embedded) == 1:
+                # Scanned page: use the scan itself; re-rendering it only blurs small text.
+                img = Image.open(io.BytesIO(embedded[0]["image"])).convert("L")
+            else:
+                pix = page.get_pixmap(dpi=PDF_RENDER_DPI, colorspace=fitz.csGRAY)
+                img = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+            pages.append({"image": img, "text": text})
+    else:
+        img = Image.open(io.BytesIO(file_bytes)).convert("L")
+        source_long_sides.append(max(img.size))
+        pages.append({"image": img, "text": ""})
+
+    for p in pages:
+        if max(p["image"].size) > MAX_IMAGE_LONG_SIDE:
+            p["image"].thumbnail((MAX_IMAGE_LONG_SIDE, MAX_IMAGE_LONG_SIDE), Image.LANCZOS)
+
+    worst = min(source_long_sides) if source_long_sides else None
+    if worst is None:
+        rating = "good"
+    elif worst < LOW_RES_LONG_SIDE:
+        rating = "low"
+    elif worst < GOOD_RES_LONG_SIDE:
+        rating = "fair"
+    else:
+        rating = "good"
+    quality = {"rating": rating, "source_long_side_px": worst, "vector_pdf": vector, "pages": len(pages)}
+    return pages, quality
+
+
+def make_tiles(img, grid=DEEP_SCAN_GRID, overlap=0.15):
+    from PIL import Image, ImageFilter, ImageOps
+
+    W, H = img.size
+    tw, th = W / grid, H / grid
+    tiles = []
+    for r in range(grid):
+        for c in range(grid):
+            box = (max(0, int(c * tw - tw * overlap)), max(0, int(r * th - th * overlap)),
+                   min(W, int((c + 1) * tw + tw * overlap)), min(H, int((r + 1) * th + th * overlap)))
+            tile = img.crop(box)
+            scale = TILE_MIN_LONG_SIDE / max(tile.size)
+            if scale > 1:
+                tile = tile.resize((int(tile.width * scale), int(tile.height * scale)), Image.LANCZOS)
+                tile = ImageOps.autocontrast(tile).filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
+            tiles.append(tile)
+    return tiles
+
+
+def stage_work_images(session, safe_name, named_images):
+    """PUT derived page/tile images under _work/<file>/ and return their stage-relative paths."""
+    stem = os.path.splitext(safe_name)[0]
+    tmp_dir = tempfile.mkdtemp()
+    paths = []
+    try:
+        for name, img in named_images:
+            local = os.path.join(tmp_dir, name)
+            with open(local, "wb") as f:
+                f.write(_image_to_png_bytes(img))
+            session.file.put(f"file://{local}", f"@{DATABASE}.{SCHEMA}.{STAGE}/_work/{stem}",
+                             auto_compress=False, overwrite=True)
+            paths.append(f"_work/{stem}/{name}")
+    finally:
+        for f in os.listdir(tmp_dir):
+            os.unlink(os.path.join(tmp_dir, f))
+        os.rmdir(tmp_dir)
+    return paths
+
+
+def _ai_extract(session, stage_file, schema):
     sql = f"""
-    SELECT SNOWFLAKE.CORTEX.AI_PARSE_DOCUMENT(
-        TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', '{filename}')
+    SELECT AI_EXTRACT(
+        file => TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', ?),
+        responseFormat => PARSE_JSON(?)
+    ) AS result
+    """
+    result = session.sql(sql, params=[stage_file, json.dumps(schema)]).collect()
+    raw = result[0]["RESULT"] if result else None
+    if not raw:
+        return {}
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    return _normalize_extraction(parsed.get("response", parsed))
+
+
+def _ocr(session, stage_file):
+    sql = f"""
+    SELECT AI_PARSE_DOCUMENT(
+        TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', ?)
     ):content::VARCHAR AS content
     """
-    result = session.sql(sql).collect()
-    if result and result[0]["CONTENT"]:
-        return result[0]["CONTENT"]
-    return ""
+    result = session.sql(sql, params=[stage_file]).collect()
+    text = (result[0]["CONTENT"] or "") if result else ""
+    # On low-resolution drawings OCR returns stray glyphs; keep it only if it has real words.
+    words = re.findall(r"[A-Za-z]{3,}", text)
+    return text if len(words) >= OCR_MIN_WORDS else ""
 
 
-def extract_content_from_image(session, filename):
-    ocr_sql = f"""
-    SELECT SNOWFLAKE.CORTEX.AI_PARSE_DOCUMENT(
-        TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', '{filename}')
-    ):content::VARCHAR AS content
-    """
-    ocr_result = session.sql(ocr_sql).collect()
-    ocr_text = ocr_result[0]["CONTENT"] if ocr_result and ocr_result[0]["CONTENT"] else ""
-
-    prompt = """Analyze this engineering diagram. Describe ONLY what you can clearly see:
+VISION_PROMPT = """Analyze this engineering diagram. Describe ONLY what you can clearly see:
 1. The type of system shown (refrigeration, reactor, distillation, piping, etc.)
 2. How equipment is connected (flow direction, piping layout)
 3. Any symbols you recognize (valves, instruments, pumps, heat exchangers)
@@ -181,33 +297,142 @@ def extract_content_from_image(session, filename):
 Be precise and factual. Preserve all tag numbers, line numbers, and labels EXACTLY as shown.
 Do NOT modify, correct, or reformat any engineering tags or identifiers."""
 
-    prompt_escaped = prompt.replace("'", "''")
-    vision_sql = f"""
-    SELECT SNOWFLAKE.CORTEX.AI_COMPLETE(
-        '{VISION_MODEL}', '{prompt_escaped}',
-        TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', '{filename}')
-    ) AS response
-    """
-    vision_text = ""
-    try:
-        vision_result = session.sql(vision_sql).collect()
-        if vision_result and vision_result[0]["RESPONSE"]:
-            vision_text = vision_result[0]["RESPONSE"]
-    except Exception:
-        pass
 
-    combined = ""
-    if ocr_text:
-        combined += f"=== OCR EXTRACTED TEXT ===\n{ocr_text}\n\n"
-    if vision_text:
-        combined += f"=== VISUAL LAYOUT DESCRIPTION ===\n{vision_text}\n"
-    return combined if combined else ""
+def _vision(session, stage_file):
+    sql = f"""
+    SELECT AI_COMPLETE(?, ?, TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', ?)) AS response
+    """
+    result = session.sql(sql, params=[VISION_MODEL, VISION_PROMPT, stage_file]).collect()
+    text = result[0]["RESPONSE"] if result else ""
+    if isinstance(text, str) and text.startswith('"'):
+        try:
+            text = json.loads(text)
+        except json.JSONDecodeError:
+            pass
+    return text or ""
+
+
+TILE_RELATIONSHIP_SCHEMA = {k: v for k, v in RELATIONSHIP_EXTRACT_SCHEMA.items() if k != "process_flow_path"}
+
+
+def merge_extractions(results):
+    """Union per-key lists from several passes, de-duplicating near-identical readings."""
+    merged = {}
+    for res in results:
+        for key, value in (res or {}).items():
+            if key == "process_flow_path":
+                continue
+            merged.setdefault(key, [])
+            for item in value or []:
+                merged[key] = _add_unique(merged[key], item)
+    for key in merged:
+        merged[key] = merged[key][:MAX_ITEMS_PER_FIELD]
+    return merged
+
+
+def _norm_key(item):
+    key = re.sub(r"[^A-Z0-9]", "", str(item).upper())
+    # Letter O misread for zero next to digits (O301 vs 0301) is the commonest OCR slip.
+    return re.sub(r"O(?=\d)|(?<=\d)O", "0", key)
+
+
+def _same_reading(short, long):
+    """True if `long` is `short` plus a name/description (>=2 extra letters),
+    e.g. 'LV-1' vs 'LV-1 FC'; but '...-8E577' vs '...-8E577-30K' stay distinct."""
+    if len(short) < 3 or short not in long:
+        return False
+    extra = long.replace(short, "", 1)
+    return sum(ch.isalpha() for ch in extra) >= 2
+
+
+def _add_unique(items, new):
+    """Add `new` unless an equivalent reading exists; prefer the more complete string."""
+    nk = _norm_key(new)
+    for i, old in enumerate(items):
+        ok = _norm_key(old)
+        if nk == ok or _same_reading(nk, ok):
+            return items
+        if _same_reading(ok, nk):
+            items[i] = new
+            return items
+    return items + [new]
+
+
+def process_document(session, file_bytes, original_name, deep_scan=True, on_step=None):
+    """Run the full extraction pipeline; returns everything save_diagram_metadata needs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    step = on_step or (lambda msg: None)
+    ext = os.path.splitext(original_name)[1].lower()
+    file_type = "pdf" if ext in PDF_EXTENSIONS else "image"
+
+    step("📤 Uploading to Snowflake stage...")
+    safe_name = upload_file_to_stage(session, file_bytes, original_name)
+
+    step("🖼️ Preparing pages" + (" and deep-scan tiles..." if deep_scan else "..."))
+    pages, quality = load_pages(file_bytes, ext)
+    quality["deep_scan"] = deep_scan
+    named = []
+    for n, page in enumerate(pages, start=1):
+        named.append((f"p{n}_full.png", page["image"]))
+        if deep_scan:
+            named += [(f"p{n}_t{i}.png", t) for i, t in enumerate(make_tiles(page["image"]))]
+    staged = stage_work_images(session, safe_name, named)
+    per_page = DEEP_SCAN_GRID ** 2 + 1 if deep_scan else 1
+
+    step(f"🔬 Extracting 9 asset categories and relationships ({len(staged)} image passes)...")
+    jobs = []  # (page_index, kind, fn)
+    for n, page in enumerate(pages):
+        full, tiles = staged[n * per_page], staged[n * per_page + 1:(n + 1) * per_page]
+        jobs.append((n, "fields", lambda f=full: _ai_extract(session, f, AI_EXTRACT_SCHEMA)))
+        jobs.append((n, "rels", lambda f=full: _ai_extract(session, f, RELATIONSHIP_EXTRACT_SCHEMA)))
+        jobs.append((n, "vision", lambda f=full: _vision(session, f)))
+        if not page["text"]:
+            jobs.append((n, "ocr", lambda f=full: _ocr(session, f)))
+        for t in tiles:
+            jobs.append((n, "tile_fields", lambda f=t: _ai_extract(session, f, AI_EXTRACT_SCHEMA)))
+            jobs.append((n, "tile_rels", lambda f=t: _ai_extract(session, f, TILE_RELATIONSHIP_SCHEMA)))
+
+    def run(job):
+        try:
+            return job[0], job[1], job[2](), None
+        except Exception as e:  # keep the other passes; report failures after
+            return job[0], job[1], None, f"{job[1]} (page {job[0] + 1}): {str(e)[:150]}"
+
+    with ThreadPoolExecutor(max_workers=EXTRACTION_WORKERS) as pool:
+        outputs = list(pool.map(run, jobs))
+
+    errors = [err for *_, err in outputs if err]
+    by_kind = lambda kind: [out for _, k, out, err in outputs if k == kind and out]
+    # Whole-page passes first so their (more complete) readings win ties.
+    fields = merge_extractions(by_kind("fields") + by_kind("tile_fields"))
+    relationships = merge_extractions(by_kind("rels") + by_kind("tile_rels"))
+    flows = [r.get("process_flow_path") for r in by_kind("rels") if r.get("process_flow_path")]
+    relationships["process_flow_path"] = " | ".join(flows)
+    fields["_source_quality"] = quality
+
+    step("📝 Assembling searchable content...")
+    content_parts = []
+    for n, page in enumerate(pages):
+        label = f" (page {n + 1})" if len(pages) > 1 else ""
+        text = page["text"] or next((o for i, k, o, _ in outputs if i == n and k == "ocr" and o), "")
+        vision = next((o for i, k, o, _ in outputs if i == n and k == "vision" and o), "")
+        if text:
+            header = "PDF TEXT LAYER" if page["text"] else "OCR TEXT (may contain misreads on drawings)"
+            content_parts.append(f"=== {header}{label} ===\n{text}\n")
+        if vision:
+            content_parts.append(f"=== VISUAL LAYOUT DESCRIPTION{label} ===\n{vision}\n")
+    return {
+        "safe_name": safe_name, "file_type": file_type, "content": "\n".join(content_parts),
+        "fields": fields, "relationships": relationships, "quality": quality, "errors": errors,
+    }
 
 
 def _normalize_extraction(parsed):
-    """Turn AI_EXTRACT values into clean lists: split on ';', drop 'None', dedupe.
+    """Turn AI_EXTRACT values into clean lists: split on ';', drop 'None' and
+    fragments without letters, and de-duplicate equivalent readings.
 
-    Dedupe also collapses the runaway repetition the model sometimes produces.
+    De-duplication also collapses the runaway repetition the model sometimes produces.
     process_flow_path stays a single string because its order is the content.
     """
     if not isinstance(parsed, dict):
@@ -227,56 +452,11 @@ def _normalize_extraction(parsed):
         items = []
         for p in parts:
             p = p.strip()
-            if p and p.lower() not in ("none", "n/a") and p not in items:
-                items.append(p)
+            if not p or p.lower() in ("none", "n/a") or not re.search(r"[A-Za-z]", p) or len(_norm_key(p)) < 3:
+                continue
+            items = _add_unique(items, p)
         cleaned[key] = items[:MAX_ITEMS_PER_FIELD]
     return cleaned
-
-
-def extract_structured_fields(session, filename):
-    """US-01/US-03: Extract 9 asset categories using AI_EXTRACT."""
-    response_format = json.dumps(AI_EXTRACT_SCHEMA)
-    sql = f"""
-    SELECT SNOWFLAKE.CORTEX.AI_EXTRACT(
-        file => TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', ?),
-        responseFormat => PARSE_JSON(?)
-    ) AS result
-    """
-    try:
-        result = session.sql(sql, params=[filename, response_format]).collect()
-        if result and result[0]["RESULT"]:
-            raw = result[0]["RESULT"]
-            if isinstance(raw, str):
-                parsed = json.loads(raw)
-            else:
-                parsed = raw
-            return _normalize_extraction(parsed.get("response", parsed))
-    except Exception as e:
-        st.warning(f"AI_EXTRACT (fields): {e}")
-    return {}
-
-
-def extract_relationships(session, filename):
-    """US-04: Extract process and control relationships."""
-    response_format = json.dumps(RELATIONSHIP_EXTRACT_SCHEMA)
-    sql = f"""
-    SELECT SNOWFLAKE.CORTEX.AI_EXTRACT(
-        file => TO_FILE('@{DATABASE}.{SCHEMA}.{STAGE}', ?),
-        responseFormat => PARSE_JSON(?)
-    ) AS result
-    """
-    try:
-        result = session.sql(sql, params=[filename, response_format]).collect()
-        if result and result[0]["RESULT"]:
-            raw = result[0]["RESULT"]
-            if isinstance(raw, str):
-                parsed = json.loads(raw)
-            else:
-                parsed = raw
-            return _normalize_extraction(parsed.get("response", parsed))
-    except Exception as e:
-        st.warning(f"AI_EXTRACT (relationships): {e}")
-    return {}
 
 
 # ── Database Operations ──
@@ -323,6 +503,15 @@ def save_diagram_metadata(session, filename, file_type, extracted_content,
 def get_all_diagrams(session):
     sql = f"SELECT * FROM {DATABASE}.{SCHEMA}.{TABLE} ORDER BY UPLOADED_AT DESC"
     return session.sql(sql).collect()
+
+
+def _document_quality(diagram):
+    try:
+        fields = diagram["EXTRACTED_FIELDS"]
+        fields = json.loads(fields) if isinstance(fields, str) else fields
+        return (fields or {}).get("_source_quality") or {}
+    except (KeyError, IndexError, json.JSONDecodeError):
+        return {}
 
 
 def delete_diagram(session, diagram_id):
@@ -594,38 +783,40 @@ def render_sidebar(session, diagrams):
                 "Description", placeholder="e.g., Ammonia refrigeration P&ID",
                 label_visibility="collapsed",
             )
+            deep_scan = st.toggle(
+                "Deep scan (tiled)", value=True,
+                help="Also reads each page as 3x3 zoomed tiles to catch small instrument and valve tags. "
+                     "About 10x more AI_EXTRACT calls per page; takes ~30-60s per page.",
+            )
             if st.button("Process & Upload", use_container_width=True, type="primary"):
+                notes = []
                 for uploaded_file in uploaded_files:
                     original_name = uploaded_file.name
-                    ext = os.path.splitext(original_name)[1].lower()
-
                     with st.status(f"Processing {original_name}...", expanded=True) as status:
-                        st.write("📤 Uploading to Snowflake stage...")
-                        file_bytes = uploaded_file.read()
-                        safe_name = upload_file_to_stage(session, file_bytes, original_name)
-
-                        st.write("📄 Extracting content (OCR + Vision)...")
-                        if ext in PDF_EXTENSIONS:
-                            extracted = extract_content_from_pdf(session, safe_name)
-                            file_type = "pdf"
-                        else:
-                            extracted = extract_content_from_image(session, safe_name)
-                            file_type = "image"
-
-                        st.write("🔬 Extracting structured fields (9 asset categories)...")
-                        fields = extract_structured_fields(session, safe_name)
-
-                        st.write("🔗 Extracting process & control relationships...")
-                        relationships = extract_relationships(session, safe_name)
-
+                        result = process_document(
+                            session, uploaded_file.read(), original_name,
+                            deep_scan=deep_scan, on_step=st.write,
+                        )
                         st.write("💾 Saving metadata...")
                         save_diagram_metadata(
-                            session, safe_name, file_type, extracted,
-                            description or "", fields, relationships, doc_type,
+                            session, result["safe_name"], result["file_type"], result["content"],
+                            description or "", result["fields"], result["relationships"], doc_type,
                         )
                         status.update(label=f"✅ {original_name} done!", state="complete")
-
+                    q = result["quality"]
+                    if q["rating"] == "low":
+                        notes.append(("warning", f"**{original_name}** is low resolution "
+                                      f"({q['source_long_side_px']} px on the long side). Tags may be "
+                                      f"misread or missed; for full extraction upload the original CAD PDF "
+                                      f"or a scan of at least {GOOD_RES_LONG_SIDE} px (~300 DPI on A3)."))
+                    if result["errors"]:
+                        notes.append(("warning", f"**{original_name}**: {len(result['errors'])} extraction "
+                                      f"pass(es) failed: {result['errors'][0]}"))
+                st.session_state.upload_notes = notes
                 st.rerun()
+
+        for level, note in st.session_state.get("upload_notes", []):
+            getattr(st, level)(note)
 
         st.markdown("---")
 
@@ -660,6 +851,10 @@ def render_sidebar(session, diagrams):
                     st.markdown(f"{icon} **{d['FILENAME'][:25]}**")
                     if dtype:
                         st.caption(f"Type: {dtype}")
+                    quality = _document_quality(d)
+                    if quality.get("rating") == "low":
+                        st.caption(f"⚠️ Low resolution ({quality.get('source_long_side_px')} px): "
+                                   "extraction may be incomplete")
                 with col2:
                     if st.button("✕", key=f"del_{d['ID']}", help="Delete"):
                         delete_diagram(session, d["ID"])
