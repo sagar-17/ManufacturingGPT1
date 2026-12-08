@@ -106,7 +106,7 @@ instructions:
 
         When answering:
         1. ALWAYS cite source documents: "According to [filename]..." or "From [filename]:"
-        2. Reference specific tag numbers exactly as shown (FT-101, TIC-202, P-101A, V-201)
+        2. Reference tag numbers exactly as they appear in the retrieved content; never invent tags
         3. Use markdown formatting: headers, bold, bullet lists, tables for readability
         4. Explain technical concepts clearly for both operators and engineers
         5. Suggest 2-3 follow-up questions at the end

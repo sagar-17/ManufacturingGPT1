@@ -48,7 +48,7 @@ STAGE = "DIAGRAMS_STAGE"
 TABLE = "DIAGRAMS"
 SEARCH_SERVICE = "DIAGRAMS_SEARCH"
 AGENT_NAME = "MANUFACTURING_GPT_AGENT"
-VISION_MODEL = "llama4-maverick"
+VISION_MODEL = "claude-sonnet-4-5"  # llama4-maverick is legacy in newer accounts
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".webp", ".tif"}
 PDF_EXTENSIONS = {".pdf"}
